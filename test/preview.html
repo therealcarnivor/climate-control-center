@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Climate control center preview</title>
+  <style>
+    html, body { height: 100%; margin: 0; background: #f3eee7; font-family: system-ui; }
+    climate-control-center { height: 100%; }
+  </style>
+</head>
+<body>
+  <climate-control-center></climate-control-center>
+  <script src="../climate-control-center.js"></script>
+  <script>
+    const card = document.querySelector("climate-control-center");
+    card.setConfig({});
+    const states = {
+      "input_boolean.occupancy": { state: "on", attributes: {} },
+      "schedule.climate_scheduling_time_control": { state: "on", attributes: {} },
+      "schedule.climate_scheduling_ac_time_control": { state: "off", attributes: {} },
+      "climate.utility_boiler_boiler_control": { state: "heat", attributes: { hvac_action: "heating" } },
+      "sensor.wittboy_outdoor_temperature": { state: "8.5", attributes: {} },
+      "input_select.ac_system_a_mode": { state: "heat", attributes: {} },
+      "input_select.ac_system_b_mode": { state: "idle", attributes: {} },
+    };
+    for (const room of card._config.rooms) {
+      if (room.sensor) states[room.sensor] = { state: "20.4", attributes: {} };
+      for (const id of [room.radiator, room.ac].filter(Boolean)) states[id] = { state: "heat", attributes: { hvac_action: "heating", current_temperature: 20.4 } };
+      for (const id of [room.heat_target, room.ac_target].filter(Boolean)) states[id] = { state: "21", attributes: { min: 7, max: 30, step: 0.5 } };
+      for (const id of [room.heat_boost, room.ac_boost].filter(Boolean)) states[id] = { state: "idle", attributes: {} };
+      if (room.override) states[room.override] = { state: "off", attributes: {} };
+      if (room.running) states[room.running] = { state: "heating", attributes: {} };
+      if (room.window) states[room.window] = { state: "off", attributes: {} };
+    }
+    card.hass = { states, callService: async () => {}, callWS: async () => [] };
+  </script>
+</body>
+</html>
