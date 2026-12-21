@@ -1,0 +1,229 @@
+"""Guarded execution primitives for the future climate controller.
+
+The controller enables this executor only after a successful handover.
+"""
+
+import asyncio
+from collections import deque
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from enum import StrEnum
+from math import isfinite
+from typing import Any
+
+from homeassistant.const import ATTR_DOMAIN, EVENT_CALL_SERVICE
+from homeassistant.core import Context, Event, HomeAssistant, callback, valid_entity_id
+from homeassistant.helpers.event import (
+    async_track_state_change_event,
+    async_track_state_report_event,
+)
+
+from .planner import Action
+
+
+class ExecutionResult(StrEnum):
+    """Outcome of an attempted action."""
+
+    COMPLETED = "completed"
+    DISABLED = "disabled"
+    STALE = "stale"
+    RECOVERY_INTERRUPTED = "recovery_interrupted"
+
+
+def service_for_action(action: Action) -> tuple[str, str, dict[str, Any]]:
+    """Translate only supported, well-formed controller actions."""
+    entity_id = action.entity_id
+    if not valid_entity_id(entity_id):
+        raise ValueError(f"Invalid action entity ID: {entity_id}")
+    domain = entity_id.split(".", 1)[0]
+    data: dict[str, Any] = {"entity_id": entity_id}
+    service = action.operation
+    if action.operation == "multisplit_conflict_off" and domain == "climate":
+        if action.value not in ("heat", "cool"):
+            raise ValueError("Invalid multisplit conflict mode")
+        service = "set_hvac_mode"
+        data["hvac_mode"] = "off"
+    elif action.operation == "set_hvac_mode" and domain == "climate":
+        if action.value not in ("heat", "cool", "off"):
+            raise ValueError("Invalid HVAC mode")
+        data["hvac_mode"] = action.value
+    elif action.operation == "set_temperature" and domain == "climate":
+        if (
+            isinstance(action.value, bool)
+            or not isinstance(action.value, (int, float))
+            or not isfinite(action.value)
+        ):
+            raise ValueError("Invalid temperature")
+        data["temperature"] = action.value
+    elif action.operation == "select_option" and domain == "input_select":
+        if action.value not in ("heat", "cool", "idle"):
+            raise ValueError("Invalid multisplit mode")
+        data["option"] = action.value
+    elif action.operation in ("turn_on", "turn_off") and domain == "input_boolean":
+        if action.value is not None:
+            raise ValueError(f"Unexpected value for {action.operation}")
+    elif action.operation == "set_value" and domain in ("input_number", "number"):
+        if (
+            isinstance(action.value, bool)
+            or not isinstance(action.value, (int, float))
+            or not isfinite(action.value)
+        ):
+            raise ValueError("Invalid helper value")
+        data["value"] = action.value
+    elif action.operation in ("start", "cancel") and domain == "timer":
+        if action.value is not None:
+            raise ValueError(f"Unexpected value for {action.operation}")
+    else:
+        raise ValueError(f"Unsupported action {action.operation} for {entity_id}")
+    return domain, service, data
+
+
+async def _recovery_delay() -> None:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 3
+    while (remaining := deadline - loop.time()) > 0:
+        await asyncio.sleep(remaining)
+
+
+class ActionExecutor:
+    """Serialize actions behind an initially disabled interlock.
+
+    The caller must re-evaluate the current configuration, exclusions, manual
+    activity and equipment state in ``authorized`` for every proposed action.
+    """
+
+    def __init__(
+        self, hass: HomeAssistant, record_action: Callable[[Action, str], None] | None = None
+    ) -> None:
+        self._hass = hass
+        self._record_action = record_action
+        self._enabled = False
+        self._generation = 0
+        self._lock = asyncio.Lock()
+        self._contexts: deque[str] = deque(maxlen=256)
+
+    @callback
+    def owns_context(self, context: Context) -> bool:
+        """Identify state updates carrying a recent executor service context."""
+        return context.id in self._contexts
+
+    def _context(self, parent: Context | None = None) -> Context:
+        context = Context(
+            parent_id=parent.id if parent else None,
+            user_id=parent.user_id if parent else None,
+        )
+        self._contexts.append(context.id)
+        return context
+
+    @callback
+    def enable(self) -> None:
+        """Enable execution only after the caller has completed handover."""
+        self._generation += 1
+        self._enabled = True
+
+    @callback
+    def disable(self) -> None:
+        """Prevent subsequent service calls and interrupt delayed recovery."""
+        self._generation += 1
+        self._enabled = False
+
+    @asynccontextmanager
+    async def async_exclusive(self) -> AsyncIterator[None]:
+        """Wait for an in-flight action and prevent new actions during an update."""
+        async with self._lock:
+            yield
+
+    async def async_call_exclusive(self, action: Action) -> None:
+        """Call an action while the caller holds the exclusive update lock."""
+        if not self._lock.locked() or not self._enabled:
+            raise RuntimeError("An enabled exclusive executor is required")
+        service_for_action(action)
+        await self._call(action, self._context())
+
+    async def async_execute(
+        self, action: Action, authorized: Callable[[Action], bool], *,
+        context: Context | None = None,
+    ) -> ExecutionResult:
+        """Execute one currently authorized action, or report why it was skipped."""
+        if action.operation == "recover_radiator":
+            if context is not None:
+                raise ValueError("Radiator recovery cannot be requested manually")
+            if not valid_entity_id(action.entity_id) or not action.entity_id.startswith("climate.") or action.value is not None:
+                raise ValueError("Invalid radiator recovery action")
+        else:
+            service_for_action(action)
+        generation = self._generation
+        async with self._lock:
+            if not self._enabled or generation != self._generation:
+                return ExecutionResult.DISABLED
+            if not authorized(action):
+                return ExecutionResult.STALE
+            if not self._enabled or generation != self._generation:
+                return ExecutionResult.DISABLED
+            if action.operation == "recover_radiator":
+                state = self._hass.states.get(action.entity_id)
+                if state is None or state.state != "heat":
+                    return ExecutionResult.STALE
+                return await self._recover(action, authorized, generation)
+            await self._call(action, self._context(context))
+            return ExecutionResult.COMPLETED
+
+    async def _call(self, action: Action, context: Context) -> None:
+        domain, service, data = service_for_action(action)
+        if self._record_action:
+            self._record_action(action, "attempted")
+        try:
+            await self._hass.services.async_call(
+                domain, service, data, blocking=True, context=context
+            )
+        except Exception:
+            if self._record_action:
+                self._record_action(action, "failed")
+            raise
+
+    async def _recover(
+        self, action: Action, authorized: Callable[[Action], bool], generation: int
+    ) -> ExecutionResult:
+        off_context = self._context()
+        interrupted = False
+
+        @callback
+        def changed(event: Event) -> None:
+            nonlocal interrupted
+            if event.context.id != off_context.id:
+                interrupted = True
+
+        @callback
+        def service_called(event: Event) -> None:
+            nonlocal interrupted
+            if (
+                event.context.id != off_context.id
+                and event.data.get(ATTR_DOMAIN) in ("climate", "homeassistant")
+            ):
+                interrupted = True
+
+        unsubscribe_changed = async_track_state_change_event(
+            self._hass, action.entity_id, changed
+        )
+        unsubscribe_reported = async_track_state_report_event(
+            self._hass, action.entity_id, changed
+        )
+        unsubscribe_service = self._hass.bus.async_listen(EVENT_CALL_SERVICE, service_called)
+        try:
+            await self._call(Action(action.entity_id, "set_hvac_mode", "off"), off_context)
+            await _recovery_delay()
+            state = self._hass.states.get(action.entity_id)
+            restore = Action(action.entity_id, "set_hvac_mode", "heat")
+            if (
+                interrupted or not self._enabled or generation != self._generation
+                or state is None or state.state != "off" or not authorized(restore)
+            ):
+                return ExecutionResult.RECOVERY_INTERRUPTED
+            if not self._enabled or generation != self._generation:
+                return ExecutionResult.RECOVERY_INTERRUPTED
+            await self._call(restore, self._context())
+            return ExecutionResult.COMPLETED
+        finally:
+            unsubscribe_changed()
+            unsubscribe_reported()
+            unsubscribe_service()

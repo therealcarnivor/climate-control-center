@@ -22,6 +22,9 @@
       "sensor.wittboy_outdoor_temperature": { state: "8.5", attributes: {} },
       "input_select.ac_system_a_mode": { state: "heat", attributes: {} },
       "input_select.ac_system_b_mode": { state: "idle", attributes: {} },
+      "automation.preview_radiators": { state: "on", attributes: { friendly_name: "Preview radiator automation" } },
+      "automation.preview_ac": { state: "on", attributes: { friendly_name: "Preview AC automation" } },
+      "automation.preview_boiler": { state: "on", attributes: { friendly_name: "Preview boiler automation" } },
     };
     for (const room of card._config.rooms) {
       if (room.sensor) states[room.sensor] = { state: "20.4", attributes: {} };
@@ -32,7 +35,151 @@
       if (room.running) states[room.running] = { state: "heating", attributes: {} };
       if (room.window) states[room.window] = { state: "off", attributes: {} };
     }
-    card.hass = { states, callService: async () => {}, callWS: async () => [] };
+    const days = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
+    const previewPicture = `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 150"><rect width="300" height="150" fill="#b9c9b0"/><path d="M0 110L120 30l180 100v20H0" fill="#d2a27d"/><circle cx="235" cy="35" r="20" fill="#f3d89a"/></svg>')}`;
+    const areas = {
+      bedroom_1: { area_id: "bedroom_1", name: "Bedroom 1", picture: previewPicture },
+      bedroom_2: { area_id: "bedroom_2", name: "Bedroom 2", picture: "media-source://image_upload/preview" },
+    };
+    const schedules = {
+      "schedule.climate_scheduling_time_control": Object.fromEntries(days.map(day => [day, [
+        { from: "06:00:00", to: "09:00:00" }, { from: "16:00:00", to: "22:30:00" },
+      ]])),
+      "schedule.climate_scheduling_ac_time_control": Object.fromEntries(days.map(day => [day, [
+        { from: "00:00:00", to: "05:00:00" }, { from: "12:00:00", to: "15:00:00" },
+      ]])),
+    };
+    for (const [id, schedule] of Object.entries(schedules)) {
+      const now = new Date();
+      const boundaries = [];
+      for (let day = 0; day < 8; day++) {
+        const date = new Date(now.getFullYear(), now.getMonth(), now.getDate() + day);
+        const weekday = days[(date.getDay() + 6) % 7];
+        for (const block of schedule[weekday]) {
+          for (const value of [block.from, block.to]) {
+            const [hour, minute, second] = value.split(":").map(Number);
+            const candidate = new Date(date.getFullYear(), date.getMonth(), date.getDate(), hour, minute, second);
+            if (candidate > now) boundaries.push(candidate);
+          }
+        }
+      }
+      states[id].state = card._scheduleActiveAt(schedule, now.getTime(), Intl.DateTimeFormat().resolvedOptions().timeZone) ? "on" : "off";
+      states[id].attributes.next_event = boundaries.sort((a, b) => a - b)[0]?.toISOString() || null;
+    }
+    let setup = { rooms: [], systems: [] }, setupRevision = 0, setupExclusions = {}, previewHandover = { active: false };
+    const mockActionHistory = [
+      { at: new Date().toISOString(), mode: "simulation", status: "proposed", entity_id: "climate.bedroom_1", operation: "set_hvac_mode", value: "heat" },
+      { at: new Date(Date.now() - 1800000).toISOString(), mode: "live", status: "attempted", entity_id: "climate.bedroom_2", operation: "set_temperature", value: 20 },
+    ];
+    let automationSelection = { revision: 0, automations: [] };
+    const previewStatus = () => ({ enabled: previewHandover.active, recovery_required: false, external_review_required: false, recovery_holds: [], issues: [], last_error: null });
+    const previewAutomations = () => Object.entries(states).filter(([id]) => id.startsWith("automation.")).map(([id, state]) => ({
+      entity_id: id, name: state.attributes.friendly_name, state: state.state, candidate: true, name_match: true, devices: [],
+    }));
+    card.hass = {
+      states, areas, config: { time_zone: Intl.DateTimeFormat().resolvedOptions().timeZone },
+      callService: async () => {},
+      callWS: async (message) => {
+        if (message.type === "climate_control_center/manual_action") {
+          const current = states[message.entity_id];
+          if (!current) throw new Error("Helper is unavailable.");
+          const value = message.operation === "set_value" ? String(message.value) : message.operation === "start" ? "active" : "idle";
+          states[message.entity_id] = { ...current, state: value };
+          card.hass = { ...card._hass, states: { ...states } };
+          return { completed: true };
+        }
+        if (message.type === "climate_control_center/dashboard_configuration") return { configured: setupRevision > 0, revision: setupRevision, configuration: structuredClone(setup) };
+        if (message.type === "climate_control_center/configuration") return { configuration: structuredClone(setup), revision: setupRevision, exclusions: structuredClone(setupExclusions), handover: structuredClone(previewHandover), control_enabled: previewHandover.active, control_status: previewStatus(), automations: previewAutomations(), automation_selection: structuredClone(automationSelection) };
+        if (message.type === "climate_control_center/automation_selection/save") {
+          if (message.revision !== automationSelection.revision) throw new Error("Automation choices changed elsewhere.");
+          automationSelection = { revision: message.revision + 1, automations: [...message.automations] };
+          return structuredClone(automationSelection);
+        }
+        if (message.type === "climate_control_center/configuration/save") {
+          if (message.revision !== setupRevision) throw new Error("Setup changed elsewhere.");
+          setup = structuredClone(message.configuration);
+          if (previewHandover.active) previewHandover.revision = setupRevision + 1;
+          return { configuration: structuredClone(setup), revision: ++setupRevision, control_enabled: previewHandover.active };
+        }
+        if (message.type === "climate_control_center/exclusion/set") {
+          if (message.revision !== setupRevision) throw new Error("Setup changed elsewhere.");
+          if (message.excluded) setupExclusions[message.entity_id] = { resume_at: new Date(Date.now() + 3600000).toISOString() };
+          else delete setupExclusions[message.entity_id];
+          return { exclusion: setupExclusions[message.entity_id] || null, control_enabled: false };
+        }
+        if (message.type === "climate_control_center/exclusion/clear") {
+          if (message.revision !== setupRevision) throw new Error("Setup changed elsewhere.");
+          setupExclusions = {};
+          return { exclusions: {} };
+        }
+        if (message.type === "climate_control_center/control/takeover") {
+          if (!message.confirmed || message.revision !== setupRevision) throw new Error("Handover not confirmed or setup changed.");
+          const original = Object.fromEntries(message.automations.map((id) => [id, states[id].state]));
+          for (const id of message.automations) states[id] = { ...states[id], state: "off" };
+          previewHandover = { active: true, revision: setupRevision, legacy: [...message.automations], original_automation_states: original };
+          setupExclusions = {};
+          card.hass = { ...card._hass, states: { ...states } };
+          return { control_status: previewStatus() };
+        }
+        if (message.type === "climate_control_center/control/stop") {
+          if (!message.restore_automations) throw new Error("Restoration must be explicitly confirmed.");
+          for (const [id, state] of Object.entries(previewHandover.original_automation_states || {})) states[id] = { ...states[id], state };
+          previewHandover = { active: false };
+          card.hass = { ...card._hass, states: { ...states } };
+          return { control_status: previewStatus(), manual_automations: [] };
+        }
+        if (message.type === "climate_control_center/control/pause") {
+          if (!previewHandover.active) throw new Error("Preview controller is not active.");
+          if (message.paused) setupExclusions[message.entity_id] = { resume_at: null };
+          else delete setupExclusions[message.entity_id];
+          return { exclusion: setupExclusions[message.entity_id] || null, control_status: previewStatus() };
+        }
+        if (message.type === "climate_control_center/preview") {
+          const ids = [
+            setup.occupancy, setup.heating_schedule, setup.ac_schedule, setup.boiler, setup.outdoor, setup.weather,
+            ...setup.systems.map((system) => system.mode_helper),
+            ...setup.rooms.flatMap((room) => [room.radiator, room.heat_target, room.heat_boost, room.running, room.ac, room.ac_target, room.ac_boost, room.sensor, room.override, room.window]),
+          ].filter(Boolean);
+          const inputs = Object.fromEntries(ids.map((id) => {
+            const entity = states[id];
+            return [id, entity ? {
+              state: entity.state, last_changed: new Date().toISOString(),
+              attributes: Object.fromEntries(["temperature", "current_temperature", "hvac_action"]
+                .filter((key) => entity.attributes?.[key] != null).map((key) => [key, entity.attributes[key]])),
+            } : null];
+          }));
+          const device = setup.rooms.find((room) => room.radiator)?.radiator;
+          return {
+            revision: setupRevision, captured_at: new Date().toISOString(), inputs,
+            control_enabled: previewHandover.active, control_status: previewStatus(),
+            actions: device ? [{ entity_id: device, operation: "set_hvac_mode", value: "heat" }] : [],
+            action_history: mockActionHistory, action_history_error: null,
+            issues: [], exclusions: structuredClone(setupExclusions),
+            limitations: ["Illustrative standalone mock: sample actions are not calculated by the real planner and no devices are controlled."],
+          };
+        }
+        if (message.type === "media_source/resolve_media") return { url: previewPicture };
+        if (message.type === "call_service") return { response: { [message.target.entity_id]: schedules[message.target.entity_id] } };
+        if (message.type === "config/entity_registry/get") return { unique_id: message.entity_id };
+        if (message.type === "schedule/list") return Object.entries(schedules).map(([id, schedule]) => ({ id, name: id, ...schedule }));
+        return {};
+      },
+      callApi: async (_method, path) => {
+        const ids = new URLSearchParams(path.split("?")[1]).get("filter_entity_id").split(",");
+        return ids.map(id => Array.from({ length: 13 }, (_, hour) => {
+          const current = states[id] || { state: "unknown", attributes: {} };
+          const climate = id.startsWith("climate.");
+          const running = id.endsWith("_radiator_running_state");
+          const sensor = id.startsWith("sensor.") && !running;
+          return {
+            entity_id: id,
+            state: running ? hour % 4 < 2 ? "heating" : "idle" : sensor ? (19 + Math.sin(hour / 3)).toFixed(1) : current.state,
+            attributes: climate ? { ...current.attributes, hvac_action: hour % 4 < 2 ? "heating" : "idle", current_temperature: 19 + Math.sin(hour / 3) } : current.attributes,
+            last_updated: new Date(Date.now() - (12 - hour) * 3600000).toISOString(),
+          };
+        }));
+      },
+    };
   </script>
 </body>
 </html>
