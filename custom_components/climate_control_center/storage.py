@@ -10,7 +10,7 @@ from homeassistant.core import CoreState, HomeAssistant, valid_entity_id
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
-from .configuration import validate_configuration
+from .configuration import AC_START_SETTINGS, validate_configuration
 
 
 class ConfigurationConflict(ValueError):
@@ -142,18 +142,34 @@ class HandoverStore:
         self._record: dict[str, Any] | None = None
 
     @staticmethod
+    def _validate_ac_settings(settings: Any) -> None:
+        if not isinstance(settings, dict) or not settings:
+            raise ValueError("Invalid stored AC settings")
+        for entity_id, values in settings.items():
+            if (
+                not isinstance(entity_id, str) or not valid_entity_id(entity_id)
+                or not entity_id.startswith("climate.")
+                or not isinstance(values, dict) or not values
+                or set(values) - set(AC_START_SETTINGS)
+                or any(not isinstance(value, str) or not value.strip() for value in values.values())
+            ):
+                raise ValueError("Invalid stored AC settings")
+
+    @staticmethod
     def _validate(data: Any) -> dict[str, Any]:
         if not isinstance(data, dict) or type(data.get("active")) is not bool:
             raise ValueError("Invalid stored handover state")
+        if "ac_settings" in data:
+            HandoverStore._validate_ac_settings(data["ac_settings"])
         if not data["active"]:
-            if set(data) != {"active"}:
+            if set(data) - {"active", "ac_settings"}:
                 raise ValueError("Invalid stored handover state")
         else:
             required = {"active", "revision", "legacy"}
             if not required <= set(data) or set(data) - required - {
                 "pending_recovery", "migration_pending", "configuration_pending",
                 "original_automation_states", "restoration_pending", "pending_targets",
-                "pending_modes", "manual_modes",
+                "pending_modes", "manual_modes", "ac_settings",
             }:
                 raise ValueError("Invalid stored handover state")
             legacy = data["legacy"]
@@ -221,7 +237,12 @@ class HandoverStore:
                         not isinstance(entity_id, str) or not valid_entity_id(entity_id)
                         or not entity_id.startswith("climate.")
                         or not isinstance(mode, dict) or set(mode) not in (
-                            ({"mode", "schedule", "at"}, {"mode", "schedule", "at", "boot"})
+                            (
+                                {"mode", "schedule", "at"}, {"mode", "schedule", "at", "boot"},
+                                {"mode", "schedule", "at", "boot", "until"},
+                                {"mode", "schedule", "at", "boot", "behavior"},
+                                {"mode", "schedule", "at", "boot", "until", "behavior"},
+                            )
                             if key == "manual_modes" else ({"mode", "schedule", "at"},)
                         )
                         or mode["mode"] not in (("off", "heat", "cool", "on") if key == "pending_modes" else ("off", "heat", "cool"))
@@ -233,6 +254,12 @@ class HandoverStore:
                             not isinstance(mode["boot"], str) or len(mode["boot"]) != 32
                             or any(char not in "0123456789abcdef" for char in mode["boot"])
                         ))
+                        or ("until" in mode and (
+                            not isinstance(mode["until"], str)
+                            or (until := dt_util.parse_datetime(mode["until"])) is None
+                            or until.tzinfo is None or until <= at
+                        ))
+                        or ("behavior" in mode and mode["behavior"] != "hold")
                     ):
                         raise ValueError("Invalid outside mode change")
         return deepcopy(data)
@@ -284,6 +311,8 @@ class HandoverStore:
             if self._record["active"]:
                 raise ValueError("An earlier handover requires review")
             record = {"active": True, "legacy": list(legacy), "revision": revision}
+            if self._record.get("ac_settings"):
+                record["ac_settings"] = deepcopy(self._record["ac_settings"])
             if migration_pending:
                 record["migration_pending"] = True
             if original_automation_states is not None:
@@ -306,6 +335,17 @@ class HandoverStore:
             record = {key: value for key, value in self._record.items() if key != "pending_targets"}
             if targets:
                 record["pending_targets"] = deepcopy(targets)
+            if record != self._record:
+                await self._save(record)
+
+    async def async_set_ac_settings(self, settings: dict[str, dict[str, str]]) -> None:
+        """Persist outside AC settings retained for setup fields left unchanged."""
+        async with self._lock:
+            if self._record is None or not self._record["active"]:
+                raise RuntimeError("An active handover is required")
+            record = {key: value for key, value in self._record.items() if key != "ac_settings"}
+            if settings:
+                record["ac_settings"] = deepcopy(settings)
             if record != self._record:
                 await self._save(record)
 
@@ -364,7 +404,10 @@ class HandoverStore:
     async def async_disarm(self) -> None:
         """Record that this controller has fully stopped."""
         async with self._lock:
-            await self._save({"active": False})
+            record = {"active": False}
+            if self._record and self._record.get("ac_settings"):
+                record["ac_settings"] = deepcopy(self._record["ac_settings"])
+            await self._save(record)
 
     async def async_mark_recovery(self, entity_id: str) -> None:
         """Record a radiator recovery before its first equipment action."""

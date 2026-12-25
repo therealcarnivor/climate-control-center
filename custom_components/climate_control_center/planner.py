@@ -7,6 +7,7 @@ from typing import Any, Mapping
 
 from homeassistant.core import State
 
+from .configuration import AC_START_SETTINGS
 from .policy import (
     ACDemand,
     ac_unit_needed,
@@ -124,6 +125,26 @@ def _temperature_action(plan: Plan, entity: State, target: float) -> None:
         plan.actions.append(Action(entity.entity_id, "set_temperature", target))
 
 
+def _ac_start_settings(plan: Plan, entity: State, room: Mapping[str, Any]) -> bool:
+    if entity.state != "off":
+        return True
+    actions = []
+    for setting in AC_START_SETTINGS:
+        value = room.get(setting)
+        if value is None:
+            continue
+        supported = entity.attributes.get(f"{setting}s")
+        if not isinstance(supported, (list, tuple)) or value not in supported:
+            plan.issues.append(f"{entity.entity_id}: {setting} {value!r} is not supported")
+            return False
+        if entity.attributes.get(setting) != value:
+            actions.append(Action(entity.entity_id, f"set_{setting}", value))
+    # Apply before the off-to-running command so fresh-plan authorization keeps
+    # these actions startup-only, even when the mode report arrives immediately.
+    plan.actions.extend(actions)
+    return True
+
+
 def away_shutdown_active(
     configuration: Mapping[str, Any], states: Mapping[str, State], now: datetime
 ) -> bool:
@@ -187,8 +208,8 @@ def build_plan(
             if schedule is None or schedule.state not in ("on", "off"):
                 plan.issues.append(f"{entity_id}: manual mode schedule is unavailable")
                 continue
-            if schedule.last_changed < datetime.fromisoformat(manual["at"]):
-                active_manual[entity_id] = manual["mode"]
+            if "until" in manual or schedule.last_changed < datetime.fromisoformat(manual["at"]):
+                active_manual[entity_id] = "hold" if manual.get("behavior") == "hold" else manual["mode"]
 
     occupied = _boolean_state(states, configuration.get("occupancy"), plan)
     if occupied is False:
@@ -335,7 +356,10 @@ def build_plan(
                     if room["ac"] in excluded and ac_boosts[room["ac"]] is not True:
                         continue
                     override = _state(states, room.get("override"))
-                    if override is not None and override.state == "on":
+                    if (
+                        override is not None and override.state == "on"
+                        and "until" not in (manual_modes or {}).get(room["ac"], {})
+                    ):
                         plan.actions.append(Action(override.entity_id, "turn_off"))
                 if key not in group_modes:
                     latched = "idle"
@@ -440,6 +464,8 @@ def build_plan(
                     continue
                 manual_mode = active_manual.get(entity_id)
                 if manual_mode is not None:
+                    if manual_mode == "hold":
+                        continue
                     if manual_mode == "off":
                         _mode_action(plan, entity, "off")
                     elif entity_id in window_resume_holds and ac_schedule is not True:
@@ -452,8 +478,9 @@ def build_plan(
                         if target is None:
                             plan.issues.append(f"{entity_id} has an invalid target")
                         elif _available(entity):
-                            _mode_action(plan, entity, manual_mode)
-                            _temperature_action(plan, entity, target)
+                            if _ac_start_settings(plan, entity, room):
+                                _mode_action(plan, entity, manual_mode)
+                                _temperature_action(plan, entity, target)
                     continue
                 if not overrides[entity_id]:
                     demand = demands[entity_id]
@@ -467,6 +494,8 @@ def build_plan(
                         target = demands[entity_id].target
                         assert target is not None
                         target = round(target, 1)
+                        if not _ac_start_settings(plan, entity, room):
+                            continue
                         if entity.state != mode or _number(entity.attributes.get("temperature")) != target:
                             plan.actions.append(Action(entity_id, "set_hvac_mode", mode))
                             plan.actions.append(Action(entity_id, "set_temperature", target))

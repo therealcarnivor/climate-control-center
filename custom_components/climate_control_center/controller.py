@@ -1,13 +1,15 @@
 """Inactive-by-default event-driven equipment controller."""
 
 import asyncio
+from collections import deque
 from collections.abc import Awaitable, Callable
 from copy import deepcopy
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta, timezone
 import logging
 from math import isfinite
 from typing import Any, TYPE_CHECKING, TypeVar
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from homeassistant.const import (
     ATTR_DOMAIN, ATTR_SERVICE, ATTR_SERVICE_DATA, EVENT_CALL_SERVICE,
@@ -23,7 +25,7 @@ from homeassistant.helpers.event import (
 from homeassistant.helpers.group import expand_entity_ids
 from homeassistant.util import dt as dt_util
 
-from .configuration import configured_entities, validate_configuration
+from .configuration import AC_START_SETTINGS, configured_entities, validate_configuration
 from .executor import ActionExecutor, ExecutionResult, service_for_action
 from .planner import (
     Action, Plan, away_shutdown_active, build_plan, observed_boost_ends, observed_windows,
@@ -63,6 +65,28 @@ def _validate_legacy(legacy: tuple[str, ...]) -> None:
         raise ValueError("Legacy automations must be distinct automation entity IDs")
 
 
+def _next_override_end(selected: str, now: datetime, zone: ZoneInfo) -> datetime:
+    if len(selected) != 5 or selected[2] != ":":
+        raise ValueError("Use a time in HH:MM format")
+    try:
+        value = time.fromisoformat(selected)
+    except ValueError as err:
+        raise ValueError("Use a time in HH:MM format") from err
+    if value.tzinfo is not None or value.second or value.microsecond or value.minute % 5:
+        raise ValueError("Choose a time in five-minute increments")
+    local = now.astimezone(zone)
+    day = local.date() + (timedelta(days=1) if value <= local.time().replace(tzinfo=None) else timedelta())
+    wall = datetime.combine(day, value)
+    candidates = {
+        wall.replace(tzinfo=zone, fold=fold).astimezone(timezone.utc)
+        for fold in (0, 1)
+        if wall.replace(tzinfo=zone, fold=fold).astimezone(timezone.utc).astimezone(zone).replace(tzinfo=None) == wall
+    }
+    if len(candidates) != 1:
+        raise ValueError("That time is ambiguous or unavailable during a clock change")
+    return candidates.pop()
+
+
 async def _finish_recorded_change(
     finish: Callable[[], Awaitable[None]], require_review: Callable[[], Awaitable[None]],
 ) -> None:
@@ -97,6 +121,12 @@ class Controller:
         self._relevant: set[str] = set()
         self._target_dependencies: dict[str, set[str]] = {}
         self._device_targets: dict[str, str] = {}
+        self._radiator_targets: dict[str, str] = {}
+        self._ac_setting_fields: dict[str, set[str]] = {}
+        self._ac_settings: dict[str, dict[str, str]] = {}
+        self._pending_ac_settings: dict[str, dict[str, str]] = {}
+        self._ac_setting_version = 0
+        self._ac_setting_task: asyncio.Task[None] | None = None
         self._device_schedules: dict[str, tuple[str, str]] = {}
         self._mode_dependencies: dict[str, set[str]] = {}
         self._pending_targets: dict[str, dict[str, Any]] = {}
@@ -106,7 +136,10 @@ class Controller:
         self._manual_modes: dict[str, dict[str, str]] = {}
         self._mode_version = 0
         self._mode_task: asyncio.Task[None] | None = None
+        self._timed_mode_timers: dict[str, Callable[[], None]] = {}
         self._auto_targets: dict[str, dict[str, Any]] = {}
+        self._state_target_helpers: set[str] = set()
+        self._target_report_mismatches: set[str] = set()
         self._auto_modes: dict[str, dict[str, str]] = {}
         self._observed: dict[tuple[str, str], dict[str, Any]] = {}
         self._observed_retried: set[tuple[str, str]] = set()
@@ -124,6 +157,7 @@ class Controller:
         self._external_call_review = False
         self._external_commands: list[dict[str, str]] = []
         self._last_external_event: tuple[str, str, str, str] | None = None
+        self._ac_setting_contexts: deque[str] = deque(maxlen=256)
         self._recovery_required = recovery_required
         self._owns_handover = False
         self._auto_recovery_allowed = False
@@ -179,6 +213,30 @@ class Controller:
         """Return accepted manual modes for preview."""
         return deepcopy(self._manual_modes)
 
+    @callback
+    def _clear_timed_mode_timers(self) -> None:
+        for unsubscribe in self._timed_mode_timers.values():
+            unsubscribe()
+        self._timed_mode_timers.clear()
+
+    @callback
+    def _track_timed_modes(self) -> None:
+        self._clear_timed_mode_timers()
+
+        @callback
+        def due(_now: datetime) -> None:
+            self.request_evaluation()
+
+        for entity_id, mode in self._manual_modes.items():
+            if "until" not in mode:
+                continue
+            deadline = datetime.fromisoformat(mode["until"])
+            if deadline <= dt_util.utcnow():
+                continue
+            self._timed_mode_timers[entity_id] = async_track_point_in_utc_time(
+                self._hass, due, deadline,
+            )
+
     def _legacy_disabled(self) -> bool:
         return all(
             (state := self._hass.states.get(entity_id)) is not None and state.state == "off"
@@ -210,6 +268,7 @@ class Controller:
                         raise ValueError("Resolve transition tracking issues before enabling control")
                 async with self._runtime.lock:
                     snapshot = await self._runtime.configuration.async_load()
+                    self._occupancy = snapshot["configuration"].get("occupancy")
                     if disable_legacy:
                         _validate_configuration(snapshot["configuration"])
                         observations = await self._runtime.control_state.async_snapshot()
@@ -312,6 +371,7 @@ class Controller:
             if snapshot["revision"] != revision:
                 raise ValueError("Climate configuration changed during handover")
             configuration = snapshot["configuration"]
+            self._occupancy = configuration.get("occupancy")
             _validate_configuration(configuration)
             exclusions = await self._runtime.exclusions.async_load()
             if exclusions and not recovering and not clear_simulations:
@@ -321,6 +381,7 @@ class Controller:
                 raise ValueError("Confirmed automations must be present and disabled")
             observations = await self._runtime.control_state.async_snapshot()
             handover = await self._runtime.handover.async_snapshot()
+            self._ac_settings = deepcopy(handover.get("ac_settings", {}))
             manual_modes = deepcopy(handover.get("manual_modes", {}))
             pending_modes = deepcopy(handover.get("pending_modes", {}))
             for entity_id, manual in list(manual_modes.items()):
@@ -328,7 +389,10 @@ class Controller:
                 if (
                     manual.get("boot") != self._boot_id
                     or schedule is None or schedule.state not in ("on", "off")
-                    or schedule.last_changed >= datetime.fromisoformat(manual["at"])
+                    or (
+                        "until" not in manual
+                        and schedule.last_changed >= datetime.fromisoformat(manual["at"])
+                    )
                 ):
                     pending_modes.setdefault(entity_id, {
                         key: manual[key] for key in ("mode", "schedule", "at")
@@ -339,7 +403,7 @@ class Controller:
             states = {state.entity_id: state for state in self._hass.states.async_all()}
             plan = self._plan(
                 configuration, exclusions if recovering else {}, observations, states,
-                manual_modes,
+                manual_modes, self._ac_settings,
             )
             if plan.issues:
                 raise ValueError("Resolve preview issues before enabling control: " + "; ".join(plan.issues))
@@ -355,7 +419,7 @@ class Controller:
                     self._runtime.transition_monitor.refresh()
                 observations = await self._runtime.control_state.async_snapshot()
                 states = {state.entity_id: state for state in self._hass.states.async_all()}
-                plan = self._plan(configuration, {}, observations, states)
+                plan = self._plan(configuration, {}, observations, states, ac_settings=self._ac_settings)
                 if plan.issues:
                     raise ValueError("Resolve preview issues before enabling control: " + "; ".join(plan.issues))
             if generation != self._generation:
@@ -390,6 +454,7 @@ class Controller:
             ]
             self._executor.enable()
             self._enabled = True
+            self._track_timed_modes()
             self._track_reports()
             self._runtime.action_history.reset_simulation()
             self._track_windows(configuration, observations)
@@ -404,6 +469,7 @@ class Controller:
         _validate_legacy(legacy)
         self._legacy = tuple(legacy)
         self._relevant = configured_entities(configuration) | set(legacy)
+        self._occupancy = configuration.get("occupancy")
         self._auto_recovery_allowed = True
         self._auto_recovery_unsubscribers = [
             self._hass.bus.async_listen(EVENT_STATE_CHANGED, self._auto_recovery_state_changed),
@@ -499,11 +565,63 @@ class Controller:
                 continue
             if not known:
                 self._pending_modes.setdefault(device, {key: mode[key] for key in ("mode", "schedule", "at")})
+            elif "until" in mode:
+                continue
             del self._manual_modes[device]
             self._mode_version += 1
             self._queue_mode_save()
+        self._capture_radiator_state(event)
         self.request_evaluation(invalidate=not self._executor.owns_context(event.context))
         self._observe_outside_state(entity_id, state, event.time_fired, event.context)
+
+    @callback
+    def _capture_target(
+        self, helper: str, value: float, at: datetime, source: str | None = None,
+    ) -> None:
+        pending: dict[str, Any] = {"value": value, "at": at.isoformat()}
+        if source is not None:
+            pending["source"] = source
+        self._pending_targets[helper] = pending
+        self._auto_targets[helper] = deepcopy(pending)
+        self._state_target_helpers.discard(helper)
+        self._target_report_mismatches.discard(helper)
+        self._observed_errors.pop(("target", helper), None)
+        self._target_version += 1
+        self._queue_target_save()
+        self.request_evaluation()
+        try:
+            self._runtime.action_history.record_external_target(source or helper, value, at)
+        except Exception:
+            _LOGGER.exception("Could not record an outside target change")
+
+    @callback
+    def _capture_radiator_state(self, event: Event[EventStateChangedData]) -> None:
+        if not self._enabled or self._executor.owns_context(event.context):
+            return
+        entity_id = event.data["entity_id"]
+        source = entity_id if entity_id in self._radiator_targets else None
+        helper = self._radiator_targets.get(entity_id, entity_id)
+        if helper not in self._radiator_targets.values():
+            return
+        # A conflicting report must not replace an explicit, unconfirmed request.
+        if helper in self._pending_targets and helper not in self._state_target_helpers:
+            return
+        state, previous = event.data["new_state"], event.data["old_state"]
+        if (
+            state is None or previous is None
+            or state.state in ("unknown", "unavailable")
+            or previous.state in ("unknown", "unavailable")
+        ):
+            return
+        try:
+            value = float(state.attributes.get("temperature") if source else state.state)
+            before = float(previous.attributes.get("temperature") if source else previous.state)
+        except (TypeError, ValueError, OverflowError):
+            return
+        if not isfinite(value) or not isfinite(before) or abs(value - before) <= 0.000001:
+            return
+        self._capture_target(helper, value, event.time_fired, source)
+        self._state_target_helpers.add(helper)
 
     @callback
     def _state_reported(self, event: Event[EventStateReportedData]) -> None:
@@ -538,18 +656,20 @@ class Controller:
                 self._auto_targets.get(helper) != target
                 or entity_id != target.get("source", helper)
                 or at < datetime.fromisoformat(target["at"])
-                or state.state in ("unknown", "unavailable")
             ):
                 continue
             value = state.attributes.get("temperature") if "source" in target else state.state
             try:
-                actual = float(value)
+                actual = float(value) if state.state not in ("unknown", "unavailable") else float("nan")
             except (TypeError, ValueError, OverflowError):
-                continue
+                actual = float("nan")
             if isfinite(actual) and abs(actual - target["value"]) <= 0.000001:
+                self._target_report_mismatches.discard(helper)
                 key = ("target", helper)
                 self._observed_retried.discard(key)
                 self._observed[key] = deepcopy(target)
+            else:
+                self._target_report_mismatches.add(helper)
         self._start_observed()
 
     @callback
@@ -701,6 +821,7 @@ class Controller:
         device_schedules: dict[str, tuple[str, str]] = {}
         mode_dependencies: dict[str, set[str]] = {}
         rooms = configuration["rooms"]
+        self._executor.set_ac_entities(frozenset(room["ac"] for room in rooms if room.get("ac")))
         systems = {system["id"]: system for system in configuration["systems"]}
         for room in rooms:
             for device, target in (("radiator", "heat_target"), ("ac", "ac_target")):
@@ -724,6 +845,15 @@ class Controller:
                 mode_dependencies[room[device]] = affected.copy()
         self._target_dependencies = dependencies
         self._device_targets = device_targets
+        self._radiator_targets = {
+            room["radiator"]: room["heat_target"] for room in rooms
+            if room.get("radiator") and room.get("heat_target")
+        }
+        self._ac_setting_fields = {
+            room["ac"]: set(AC_START_SETTINGS)
+            for room in rooms if room.get("ac")
+        }
+        self._state_target_helpers.intersection_update(self._radiator_targets.values())
         self._device_schedules = device_schedules
         self._mode_dependencies = mode_dependencies
         if self._enabled:
@@ -797,6 +927,78 @@ class Controller:
             await asyncio.shield(task)
             if self._target_task is task:
                 self._target_task = None
+
+    @callback
+    def _queue_ac_setting_save(self) -> None:
+        if self._ac_setting_task is not None and self._ac_setting_task.done():
+            self._ac_setting_task = None
+        if self._ac_setting_task is None:
+            self._ac_setting_task = self._hass.async_create_task(self._save_ac_settings())
+            self._ac_setting_task.add_done_callback(self._ac_setting_save_finished)
+
+    async def _save_ac_settings(self) -> None:
+        while True:
+            version = self._ac_setting_version
+            pending = deepcopy(self._pending_ac_settings)
+            recovery_task = None
+            async with self._executor.async_exclusive():
+                async with self._runtime.lock:
+                    handover = await self._runtime.handover.async_snapshot()
+                    if handover.get("pending_recovery"):
+                        recovery_task = self._task
+                        if recovery_task is None or recovery_task.done():
+                            raise ValueError("A radiator recovery requires review before saving AC settings")
+                    else:
+                        snapshot = await self._runtime.configuration.async_load()
+                        configuration = snapshot["configuration"]
+                        changed = False
+                        for room in configuration["rooms"]:
+                            for field, value in pending.get(room.get("ac"), {}).items():
+                                if room.get(field) != value:
+                                    room[field] = value
+                                    changed = True
+                        if changed:
+                            await self._runtime.handover.async_mark_configuration(snapshot["revision"])
+                            result = await self._runtime.configuration.async_save(configuration, snapshot["revision"])
+                            # AC start settings do not affect transition tracking or its queued events.
+                            await self._runtime.handover.async_finish_configuration(result["revision"])
+                        for entity_id, fields in pending.items():
+                            retained = self._ac_settings.get(entity_id)
+                            if retained is not None:
+                                for field in fields:
+                                    retained.pop(field, None)
+                                if not retained:
+                                    del self._ac_settings[entity_id]
+                        await self._runtime.handover.async_set_ac_settings(deepcopy(self._ac_settings))
+            if recovery_task is not None:
+                await asyncio.shield(recovery_task)
+                continue
+            for entity_id, fields in pending.items():
+                current = self._pending_ac_settings.get(entity_id, {})
+                for field, value in fields.items():
+                    if current.get(field) == value:
+                        del current[field]
+                if not current:
+                    self._pending_ac_settings.pop(entity_id, None)
+            self.request_evaluation()
+            if version == self._ac_setting_version:
+                return
+
+    async def _flush_ac_settings(self) -> None:
+        while (task := self._ac_setting_task) is not None:
+            await asyncio.shield(task)
+            if self._ac_setting_task is task:
+                self._ac_setting_task = None
+
+    @callback
+    def _ac_setting_save_finished(self, task: asyncio.Task[None]) -> None:
+        if self._ac_setting_task is task:
+            self._ac_setting_task = None
+        if task.cancelled():
+            self._halt("Outside AC setting persistence was interrupted; review control")
+        elif (error := task.exception()) is not None:
+            _LOGGER.error("Outside AC setting persistence failed", exc_info=error)
+            self._halt("Outside AC setting persistence failed; review control")
 
     @callback
     def _queue_mode_save(self) -> None:
@@ -887,24 +1089,15 @@ class Controller:
                 self._observed_errors.pop(("mode", source), None)
             if value is not None:
                 helper = self._device_targets[source]
-                self._pending_targets[helper] = {
-                    "value": value, "at": event.time_fired.isoformat(), "source": source,
-                }
-                self._auto_targets[helper] = deepcopy(self._pending_targets[helper])
-                self._observed_errors.pop(("target", helper), None)
+                self._capture_target(helper, value, event.time_fired, source)
         if mode is not None:
             self._mode_version += 1
             self._queue_mode_save()
-        if value is not None:
-            self._target_version += 1
-            self._queue_target_save()
         self.request_evaluation()
         try:
             for source in targets:
                 if mode is not None:
                     self._runtime.action_history.record_external_mode(source, mode, event.time_fired)
-                if value is not None:
-                    self._runtime.action_history.record_external_target(source, value, event.time_fired)
         except Exception:
             _LOGGER.exception("Could not record an outside climate request")
         return True
@@ -912,6 +1105,11 @@ class Controller:
     @callback
     def _service_called(self, event: Event) -> None:
         domain = event.data.get(ATTR_DOMAIN)
+        if self._ac_setting_command(event):
+            self._capture_outside_ac_setting(event)
+            return
+        if self._occupancy_command(event):
+            return
         if domain == "automation" and self._automation_command_relevant(event):
             self._record_external_command(event)
             self.request_evaluation()
@@ -934,13 +1132,39 @@ class Controller:
             if not complex_target and isinstance(targets, (list, tuple)) and all(isinstance(item, str) for item in targets):
                 if self._explicitly_unrelated(targets):
                     return
-                if (
-                    domain == "input_boolean" and event.data.get(ATTR_SERVICE) in ("turn_on", "turn_off", "toggle")
-                    and set(data) == {"entity_id"} and targets and set(targets) == {self._occupancy}
-                ):
-                    return
                 if domain == "climate" and self._capture_climate_request(event, data, targets):
                     return
+                if (
+                    self._enabled and domain == "input_number"
+                    and event.data.get(ATTR_SERVICE) in ("increment", "decrement")
+                    and set(data) == {"entity_id"} and targets and len(set(targets)) == len(targets)
+                    and all(item in self._device_targets.values() for item in targets)
+                ):
+                    values: dict[str, float] = {}
+                    for item in targets:
+                        state = self._hass.states.get(item)
+                        if state is None or state.state in ("unknown", "unavailable"):
+                            break
+                        try:
+                            current = float(state.state)
+                            step = float(state.attributes["step"])
+                            minimum = float(state.attributes["min"])
+                            maximum = float(state.attributes["max"])
+                        except (KeyError, TypeError, ValueError, OverflowError):
+                            break
+                        if (
+                            not all(isfinite(value) for value in (current, step, minimum, maximum))
+                            or step <= 0 or not minimum <= current <= maximum
+                        ):
+                            break
+                        values[item] = (
+                            min(current + step, maximum) if event.data[ATTR_SERVICE] == "increment"
+                            else max(current - step, minimum)
+                        )
+                    else:
+                        for item, value in values.items():
+                            self._capture_target(item, value, event.time_fired)
+                        return
                 if (
                     self._enabled and domain in ("input_number", "number")
                     and event.data.get(ATTR_SERVICE) == "set_value" and targets
@@ -952,22 +1176,44 @@ class Controller:
                         value = float("nan")
                     if isfinite(value):
                         for item in targets:
-                            self._pending_targets[item] = {"value": value, "at": event.time_fired.isoformat()}
-                            self._auto_targets[item] = deepcopy(self._pending_targets[item])
-                            self._observed_errors.pop(("target", item), None)
-                        self._target_version += 1
-                        self._queue_target_save()
-                        self.request_evaluation()
-                        try:
-                            for item in targets:
-                                self._runtime.action_history.record_external_target(item, value, event.time_fired)
-                        except Exception:
-                            _LOGGER.exception("Could not record an outside target change")
+                            self._capture_target(item, value, event.time_fired)
                         return
         # A state event can precede completion of the service that caused it.
         self._record_external_command(event)
         self.request_evaluation()
         self._queue_auto_recovery()
+
+    def _capture_outside_ac_setting(self, event: Event) -> None:
+        """Queue explicit outside AC settings for the corresponding setup fields."""
+        if not self._enabled or self._executor.owns_context(event.context):
+            return
+        service = event.data.get(ATTR_SERVICE)
+        setting = service.removeprefix("set_") if isinstance(service, str) else None
+        if setting not in AC_START_SETTINGS:
+            return
+        data = event.data.get(ATTR_SERVICE_DATA)
+        if not isinstance(data, dict) or set(data) != {"entity_id", setting}:
+            return
+        value = data[setting]
+        if not isinstance(value, str) or not value.strip():
+            return
+        target = data["entity_id"]
+        targets = [target] if isinstance(target, str) else target
+        if not isinstance(targets, (list, tuple)) or not targets:
+            return
+        changed = False
+        for entity_id in targets:
+            if (
+                not isinstance(entity_id, str)
+                or setting not in self._ac_setting_fields.get(entity_id, set())
+            ):
+                continue
+            self._pending_ac_settings.setdefault(entity_id, {})[setting] = value
+            changed = True
+        if changed:
+            self._ac_setting_version += 1
+            self.request_evaluation()
+            self._queue_ac_setting_save()
 
     def _explicitly_unrelated(self, targets: list[str] | tuple[str, ...]) -> bool:
         """Ignore explicit targets only when they cannot match configured entities."""
@@ -1036,6 +1282,8 @@ class Controller:
     @callback
     def _handover_service_called(self, event: Event) -> None:
         """Conservatively watch commands while the controller is starting."""
+        if self._ac_setting_command(event) or self._occupancy_command(event):
+            return
         data = event.data.get(ATTR_SERVICE_DATA)
         if isinstance(data, dict) and not any(
             key in data for key in ("device_id", "area_id", "floor_id", "label_id")
@@ -1058,6 +1306,39 @@ class Controller:
             )
         ):
             self._record_external_command(event)
+
+    def _occupancy_command(self, event: Event) -> bool:
+        if (
+            not self._occupancy or event.data.get(ATTR_DOMAIN) != "input_boolean"
+            or event.data.get(ATTR_SERVICE) not in ("turn_on", "turn_off", "toggle")
+        ):
+            return False
+        data = event.data.get(ATTR_SERVICE_DATA)
+        if not isinstance(data, dict) or set(data) != {"entity_id"}:
+            return False
+        target = data["entity_id"]
+        targets = [target] if isinstance(target, str) else target
+        return (
+            isinstance(targets, (list, tuple)) and bool(targets)
+            and all(isinstance(item, str) for item in targets)
+            and set(targets) == {self._occupancy}
+        )
+
+    def _ac_setting_command(self, event: Event) -> bool:
+        setting = (
+            event.data.get(ATTR_DOMAIN) == "climate"
+            and event.data.get(ATTR_SERVICE) in {
+                f"set_{setting}" for setting in AC_START_SETTINGS
+            }
+        )
+        if setting:
+            self._ac_setting_contexts.append(event.context.id)
+        return setting
+
+    @callback
+    def owns_ac_setting_context(self, context: Context) -> bool:
+        """Identify fan/swing reports that must not establish a manual hold."""
+        return context.id in self._ac_setting_contexts
 
     @callback
     def _interval(self, _now: datetime) -> None:
@@ -1095,6 +1376,8 @@ class Controller:
         self._enabled = False
         self._dirty = False
         self._auto_targets.clear()
+        self._state_target_helpers.clear()
+        self._target_report_mismatches.clear()
         self._auto_modes.clear()
         self._observed.clear()
         self._observed_retried.clear()
@@ -1112,6 +1395,7 @@ class Controller:
             self._unsubscribe_reported = None
         self._clear_window_timers()
         self._clear_occupancy_timer()
+        self._clear_timed_mode_timers()
         if self._retry:
             self._retry.cancel()
             self._retry = None
@@ -1128,6 +1412,8 @@ class Controller:
         if (task := self._observed_task) is not None:
             await asyncio.shield(task)
         self._auto_targets.clear()
+        self._state_target_helpers.clear()
+        self._target_report_mismatches.clear()
         self._auto_modes.clear()
         self._observed.clear()
         self._observed_retried.clear()
@@ -1135,6 +1421,7 @@ class Controller:
         async with self._lifecycle:
             await self._flush_pending_targets()
             await self._flush_pending_modes()
+            await self._flush_ac_settings()
             if not preserve_handover and (self._owns_handover or self._recovery_required):
                 record = await self._runtime.handover.async_load()
                 if record.get("restoration_pending"):
@@ -1153,6 +1440,7 @@ class Controller:
                 self._unsubscribe_reported = None
             self._clear_window_timers()
             self._clear_occupancy_timer()
+            self._clear_timed_mode_timers()
             if self._retry:
                 self._retry.cancel()
                 self._retry = None
@@ -1310,11 +1598,15 @@ class Controller:
             self._owns_handover = True
             self._recovery_required = False
 
-    async def async_resume_after_external_review(self) -> None:
+    async def async_resume_after_external_review(
+        self, *, expected_commands: list[dict[str, str]] | None = None,
+    ) -> None:
         """Resume after an operator confirms external commands have finished."""
         async with self._lifecycle:
             if not self._enabled or not self._external_call_review:
                 raise ValueError("There is no active external-command pause to review")
+            if expected_commands is not None and self._external_commands != expected_commands:
+                raise ValueError("Outside commands changed; refresh the review")
             generation = self._generation
             if self._runtime.transition_monitor:
                 await self._runtime.transition_monitor.async_flush()
@@ -1332,11 +1624,21 @@ class Controller:
 
     async def async_resume_after_target_review(
         self, *, expected: dict[str, dict[str, Any]] | None = None,
+        resolution: str | None = None, reported: float | None = None,
     ) -> None:
         """Release selected target holds after review or a matching report."""
+        if resolution is not None and (
+            resolution not in ("retry", "reported") or expected is None or len(expected) != 1
+            or type(reported) not in (int, float) or not isfinite(reported)
+        ):
+            raise ValueError("Invalid target review choice")
         async with self._lifecycle:
-            if not self._enabled or not self._pending_targets or self._external_call_review:
-                raise ValueError("There are no target changes ready for review")
+            if not self._enabled:
+                raise ValueError("Activate the controller before resolving targets")
+            if self._external_call_review:
+                raise ValueError("Review outside commands before resolving targets")
+            if not self._pending_targets:
+                raise ValueError("There are no target changes ready for review; refresh the review")
             self.request_evaluation()
             async with self._executor.async_exclusive():
                 await self._flush_pending_targets()
@@ -1345,6 +1647,63 @@ class Controller:
                 selected = deepcopy(self._pending_targets if expected is None else expected)
                 if not selected or any(self._pending_targets.get(entity_id) != pending for entity_id, pending in selected.items()):
                     raise _ControlChangedDuringReview("Control changed during target review; check equipment again")
+                chosen = {entity_id: pending["value"] for entity_id, pending in selected.items()}
+
+                def current_target(entity_id: str, pending: dict[str, Any]) -> float:
+                    source = pending.get("source")
+                    state = self._hass.states.get(source or entity_id)
+                    if state is None or state.state in ("unknown", "unavailable"):
+                        return float("nan")
+                    try:
+                        return float(state.attributes.get("temperature") if source else state.state)
+                    except (TypeError, ValueError, OverflowError):
+                        return float("nan")
+
+                def review_unchanged() -> bool:
+                    return (
+                        self._enabled and self._legacy_disabled()
+                        and generation == self._generation and version == self._target_version
+                        and not self._external_call_review
+                        and all(self._pending_targets.get(entity_id) == pending for entity_id, pending in selected.items())
+                        and (
+                            resolution is None or not self._pending_modes
+                            and not any(
+                                self._recovery_holds & self._target_dependencies.get(entity_id, set())
+                                for entity_id in selected
+                            )
+                        )
+                    )
+
+                if resolution is not None:
+                    entity_id, pending = next(iter(selected.items()))
+                    source = pending.get("source")
+                    if source and self._device_targets.get(source) != entity_id:
+                        raise ValueError(f"{source}: target configuration changed; review control")
+                    actual = current_target(entity_id, pending)
+                    if not isfinite(actual) or abs(actual - reported) > 0.000001:
+                        raise ValueError(f"{source or entity_id}: reported target changed or is unavailable; refresh review")
+                    if self._pending_modes:
+                        raise ValueError("Review pending mode changes before resolving targets")
+                    if self._recovery_holds & self._target_dependencies.get(entity_id, set()):
+                        raise ValueError("Equipment is held for interrupted recovery; review it before resolving targets")
+                    if not review_unchanged():
+                        raise _ControlChangedDuringReview("Control changed during target review; check equipment again")
+                    if resolution == "reported":
+                        chosen[entity_id] = actual
+                    else:
+                        action = Action(source or entity_id, "set_temperature" if source else "set_value", pending["value"])
+                        try:
+                            await self._executor.async_call_exclusive(
+                                action, authorized=lambda: review_unchanged()
+                                and abs(current_target(entity_id, pending) - reported) <= 0.000001,
+                            )
+                        except ValueError:
+                            raise
+                        except Exception as err:
+                            _LOGGER.exception("Could not retry an outside target")
+                            raise ValueError(f"{source or entity_id}: requested target could not be retried") from err
+                        if not review_unchanged():
+                            raise _ControlChangedDuringReview("Control changed during target review; check equipment again")
                 for entity_id, pending in selected.items():
                     if source := pending.get("source"):
                         if self._device_targets.get(source) != entity_id:
@@ -1358,27 +1717,41 @@ class Controller:
                             )
                         except (TypeError, ValueError):
                             actual = float("nan")
-                        if not isfinite(actual) or abs(actual - pending["value"]) > 0.000001:
-                            raise ValueError(f"{source}: requested target is not confirmed")
+                        if not isfinite(actual) or abs(actual - chosen[entity_id]) > 0.000001:
+                            # An older in-flight controller action may overwrite the
+                            # already observed request before this lock is acquired.
+                            overwritten_by_controller = (
+                                resolution is None and expected is not None and self._auto_targets.get(entity_id) == pending
+                                and entity_id not in self._target_report_mismatches
+                                and state is not None and isfinite(actual)
+                                and state.last_updated >= datetime.fromisoformat(pending["at"])
+                                and self._executor.owns_context(state.context)
+                            )
+                            if not overwritten_by_controller:
+                                raise ValueError(f"{source}: requested target is not confirmed")
                         continue
                     state = self._hass.states.get(entity_id)
                     try:
                         actual = float(state.state) if state is not None else float("nan")
                     except ValueError:
                         actual = float("nan")
-                    if not isfinite(actual) or abs(actual - pending["value"]) > 0.000001:
+                    if not isfinite(actual) or abs(actual - chosen[entity_id]) > 0.000001:
                         raise ValueError(f"{entity_id}: requested target is not confirmed")
                 for entity_id, pending in selected.items():
                     if "source" not in pending:
                         continue
                     if (
-                        not self._enabled or not self._legacy_disabled()
-                        or generation != self._generation or version != self._target_version
-                        or self._external_call_review
+                        not review_unchanged()
                     ):
                         raise _ControlChangedDuringReview("Control changed during target review; check equipment again")
                     try:
-                        await self._executor.async_call_exclusive(Action(entity_id, "set_value", pending["value"]))
+                        await self._executor.async_call_exclusive(
+                            Action(entity_id, "set_value", chosen[entity_id]),
+                            authorized=(
+                                lambda: review_unchanged()
+                                and abs(current_target(entity_id, pending) - chosen[entity_id]) <= 0.000001
+                            ) if resolution is not None else None,
+                        )
                     except Exception as err:
                         _LOGGER.exception("Could not synchronize an outside climate target")
                         raise ValueError(f"{entity_id}: target helper could not be updated") from err
@@ -1387,8 +1760,16 @@ class Controller:
                         actual = float(state.state) if state is not None else float("nan")
                     except ValueError:
                         actual = float("nan")
-                    if not isfinite(actual) or abs(actual - pending["value"]) > 0.000001:
+                    if not isfinite(actual) or abs(actual - chosen[entity_id]) > 0.000001:
                         raise ValueError(f"{entity_id}: synchronized target is not confirmed")
+                if resolution is not None and (
+                    not review_unchanged() or any(
+                        not isfinite(actual := current_target(entity_id, pending))
+                        or abs(actual - chosen[entity_id]) > 0.000001
+                        for entity_id, pending in selected.items()
+                    )
+                ):
+                    raise _ControlChangedDuringReview("Control changed during target review; check equipment again")
                 try:
                     remaining = {
                         entity_id: pending for entity_id, pending in self._pending_targets.items()
@@ -1412,8 +1793,10 @@ class Controller:
                 self._pending_targets = remaining
                 self._target_version += 1
                 for entity_id, pending in selected.items():
+                    self._state_target_helpers.discard(entity_id)
                     if self._auto_targets.get(entity_id) == pending:
                         self._auto_targets.pop(entity_id, None)
+                    self._target_report_mismatches.discard(entity_id)
                     self._observed.pop(("target", entity_id), None)
                     self._observed_errors.pop(("target", entity_id), None)
                 self.request_evaluation()
@@ -1456,8 +1839,15 @@ class Controller:
                         raise ValueError(f"{entity_id}: requested mode is not confirmed")
                     if schedule is None or schedule.state not in ("on", "off"):
                         raise ValueError(f"{pending['schedule']}: schedule state is unavailable")
-                    if schedule.last_changed < datetime.fromisoformat(pending["at"]):
+                    previous = manual.get(entity_id, {})
+                    retain_until = (
+                        "until" in previous
+                        and datetime.fromisoformat(previous["until"]) > datetime.fromisoformat(pending["at"])
+                    )
+                    if retain_until or schedule.last_changed < datetime.fromisoformat(pending["at"]):
                         manual[entity_id] = {**pending, "mode": state.state, "boot": self._boot_id}
+                        if retain_until:
+                            manual[entity_id]["until"] = previous["until"]
                     else:
                         manual.pop(entity_id, None)
                 try:
@@ -1483,6 +1873,7 @@ class Controller:
                 self._manual_modes = manual
                 self._pending_modes = remaining
                 self._mode_version += 1
+                self._track_timed_modes()
                 for entity_id, pending in selected.items():
                     if self._auto_modes.get(entity_id) == pending:
                         self._auto_modes.pop(entity_id, None)
@@ -1490,11 +1881,15 @@ class Controller:
                     self._observed_errors.pop(("mode", entity_id), None)
                 self.request_evaluation()
 
-    async def async_review_before_activation(self) -> None:
+    async def async_review_before_activation(
+        self, *, expected_commands: list[dict[str, str]] | None = None,
+    ) -> None:
         """Acknowledge an interrupted command after an operator checks equipment."""
         async with self._lifecycle:
             if self._enabled or self._recovery_required or not self._external_call_review:
                 raise ValueError("There is no inactive command requiring review")
+            if expected_commands is not None and self._external_commands != expected_commands:
+                raise ValueError("Outside commands changed; refresh the review")
             self._external_call_review = False
             unsubscribe = self._hass.bus.async_listen(EVENT_CALL_SERVICE, self._handover_service_called)
             try:
@@ -1555,6 +1950,23 @@ class Controller:
             }
             if any(bindings.get(device) != manual["schedule"] for device, manual in self._manual_modes.items()):
                 raise ValueError("Stop control before removing a device or schedule with a manual mode")
+            timed_devices = {
+                device for device, manual in self._manual_modes.items() if "until" in manual
+            }
+            if timed_devices:
+                async with self._runtime.lock:
+                    old = (await self._runtime.configuration.async_load())["configuration"]
+                old_helpers = {room["ac"]: room.get("override") for room in old["rooms"] if room.get("ac")}
+                new_helpers = {
+                    room["ac"]: room.get("override") for room in configuration["rooms"] if room.get("ac")
+                }
+                if any(old_helpers.get(device) != new_helpers.get(device) for device in timed_devices):
+                    raise ValueError("Remove the timed override before changing its helper")
+                if any(
+                    new_helpers.get(device) and list(new_helpers.values()).count(new_helpers[device]) != 1
+                    for device in timed_devices
+                ):
+                    raise ValueError("A timed override helper cannot be shared")
             _validate_configuration(configuration)
             previous_relevant = self._relevant
             self._relevant = previous_relevant | configured_entities(configuration)
@@ -1587,7 +1999,10 @@ class Controller:
                 exclusions = await self._runtime.exclusions.async_load()
                 observations = await self._runtime.control_state.async_snapshot()
                 states = {state.entity_id: state for state in self._hass.states.async_all()}
-                plan = self._plan(configuration, exclusions, observations, states, self._manual_modes)
+                plan = self._plan(
+                    configuration, exclusions, observations, states,
+                    self._manual_modes, self._ac_settings,
+                )
                 if plan.issues:
                     raise ValueError("Resolve configuration issues before saving: " + "; ".join(plan.issues))
                 if not self._enabled or generation != self._generation or self._external_call_review:
@@ -1632,6 +2047,139 @@ class Controller:
                 raise
             self.request_evaluation()
             return result
+
+    async def async_set_manual_override_end(
+        self, entity_id: str, selected: str | None, *, expected_helper: str | None,
+    ) -> str | None:
+        """Set or cancel a one-off end time for an active AC manual override."""
+        async with self._lifecycle:
+            if not self._enabled or not self._legacy_disabled() or self._external_call_review:
+                raise ValueError("Climate control must be active and not awaiting review")
+            async with self._executor.async_exclusive():
+                await self._flush_pending_modes()
+                if self._runtime.transition_monitor:
+                    await self._runtime.transition_monitor.async_flush()
+                    if self._runtime.transition_monitor.issues:
+                        raise ValueError("Resolve transition tracking issues first")
+                async with self._runtime.lock:
+                    configuration = (await self._runtime.configuration.async_load())["configuration"]
+                    room = next((item for item in configuration["rooms"] if item.get("ac") == entity_id), None)
+                if room is None or entity_id in self._pending_modes or self._target_blocked(entity_id):
+                    raise ValueError("The AC is not available for a timed override")
+                if room.get("override") != expected_helper:
+                    raise ValueError("AC configuration changed; refresh and try again")
+                if expected_helper and sum(
+                    item.get("override") == expected_helper for item in configuration["rooms"]
+                ) != 1:
+                    raise ValueError("A timed override requires an unshared override helper")
+                state = self._hass.states.get(entity_id)
+                schedule_id = configuration.get("ac_schedule")
+                schedule = self._hass.states.get(schedule_id) if schedule_id else None
+                helper = self._hass.states.get(room.get("override")) if room.get("override") else None
+                current = self._manual_modes.get(entity_id)
+                if not current and (helper is None or helper.state != "on"):
+                    raise ValueError("There is no active manual override")
+                if selected is None and (not current or "until" not in current):
+                    raise ValueError("There is no timed override to remove")
+                if state is None or state.state not in ("off", "heat", "cool"):
+                    raise ValueError("The AC mode is unavailable")
+                if schedule is None or schedule.state not in ("on", "off"):
+                    raise ValueError("The AC schedule is unavailable")
+                now = dt_util.utcnow()
+                until: datetime | None = None
+                if selected is not None:
+                    until = _next_override_end(selected, now, ZoneInfo(self._hass.config.time_zone))
+                mode = {
+                    "mode": current["mode"] if current else state.state,
+                    "schedule": schedule_id, "at": now.isoformat(), "boot": self._boot_id,
+                }
+                if current is None or current.get("behavior") == "hold":
+                    mode["behavior"] = "hold"
+                if until is not None:
+                    mode["until"] = until.isoformat()
+                version = self._mode_version
+                manual = deepcopy(self._manual_modes)
+                manual[entity_id] = mode
+                try:
+                    await self._runtime.handover.async_set_mode_state(deepcopy(self._pending_modes), manual)
+                except asyncio.CancelledError:
+                    self._halt("Timed override update was interrupted; review control")
+                    raise
+                except Exception:
+                    self._halt("Timed override could not be saved; review control")
+                    raise
+                if not self._enabled or version != self._mode_version or self._external_call_review:
+                    self._queue_mode_save()
+                    raise ValueError("Control changed while saving; review the equipment")
+                self._manual_modes = manual
+                self._mode_version += 1
+                self._track_timed_modes()
+                self.request_evaluation()
+                return until.isoformat() if until else None
+
+    async def _expire_timed_modes(self) -> None:
+        due = {
+            entity_id: deepcopy(mode) for entity_id, mode in self._manual_modes.items()
+            if "until" in mode and datetime.fromisoformat(mode["until"]) <= dt_util.utcnow()
+        }
+        if not due or self._external_call_review:
+            return
+        async with self._executor.async_exclusive():
+            if self._runtime.transition_monitor:
+                await self._runtime.transition_monitor.async_flush()
+                if self._runtime.transition_monitor.issues:
+                    raise ValueError("Transition tracking requires review")
+            async with self._runtime.lock:
+                configuration = (await self._runtime.configuration.async_load())["configuration"]
+            for entity_id, mode in due.items():
+                if not self._enabled or self._external_call_review:
+                    return
+                if self._manual_modes.get(entity_id) != mode or entity_id in self._pending_modes or self._target_blocked(entity_id):
+                    continue
+                room = next((item for item in configuration["rooms"] if item.get("ac") == entity_id), None)
+                if room is None or configuration.get("ac_schedule") != mode["schedule"]:
+                    raise ValueError(f"{entity_id}: timed override configuration changed")
+                schedule = self._hass.states.get(mode["schedule"])
+                if schedule is None or schedule.state not in ("on", "off"):
+                    raise ValueError(f"{mode['schedule']}: schedule unavailable at override expiry")
+                version = self._mode_version
+                observed_at = dt_util.utcnow()
+                helper_id = room.get("override")
+                if helper_id and sum(
+                    item.get("override") == helper_id for item in configuration["rooms"]
+                ) != 1:
+                    raise ValueError(f"{helper_id}: override helper is shared")
+                helper = self._hass.states.get(helper_id) if helper_id else None
+                if helper_id and (helper is None or helper.state not in ("on", "off")):
+                    raise ValueError(f"{helper_id}: override is unavailable")
+                if helper is not None and helper.state == "on":
+                    await self._executor.async_call_exclusive(
+                        Action(helper_id, "turn_off"),
+                        authorized=lambda: (
+                            self._manual_modes.get(entity_id) == mode
+                            and entity_id not in self._pending_modes and not self._external_call_review
+                        ),
+                    )
+                    helper = self._hass.states.get(helper_id)
+                    if helper is None or helper.state != "off":
+                        raise ValueError(f"{helper_id}: override did not turn off")
+                if self._runtime.transition_monitor:
+                    await self._runtime.transition_monitor.async_flush()
+                await self._runtime.control_state.async_clear_manual_ac(entity_id, observed_at=observed_at)
+                if (
+                    not self._enabled or self._external_call_review or version != self._mode_version
+                    or entity_id in self._pending_modes
+                ):
+                    raise ValueError(f"{entity_id}: control changed during override expiry")
+                manual = deepcopy(self._manual_modes)
+                del manual[entity_id]
+                await self._runtime.handover.async_set_mode_state(deepcopy(self._pending_modes), manual)
+                if not self._enabled or version != self._mode_version or self._external_call_review:
+                    self._queue_mode_save()
+                    raise ValueError(f"{entity_id}: control changed while saving override expiry")
+                self._manual_modes = manual
+                self._mode_version += 1
+            self._track_timed_modes()
 
     async def async_manual_action(self, action: Action, context: Context) -> None:
         """Serialize a card target or boost command with controller actions."""
@@ -1707,11 +2255,19 @@ class Controller:
         configuration: dict[str, Any], exclusions: dict[str, Any],
         observations: dict[str, Any], states: dict[str, State],
         manual_modes: dict[str, dict[str, str]] | None = None,
+        ac_settings: dict[str, dict[str, str]] | None = None,
     ) -> Plan:
         holds, opened = observed_windows(observations)
+        effective_configuration = deepcopy(configuration)
+        for room in effective_configuration["rooms"]:
+            if not room.get("ac"):
+                continue
+            for setting, value in (ac_settings or {}).get(room["ac"], {}).items():
+                if setting in AC_START_SETTINGS and not room.get(setting):
+                    room[setting] = value
         return build_plan(
-            configuration, states, now=dt_util.utcnow(), excluded=frozenset(exclusions),
-            boost_ended=observed_boost_ends(configuration, observations, exclusions, states),
+            effective_configuration, states, now=dt_util.utcnow(), excluded=frozenset(exclusions),
+            boost_ended=observed_boost_ends(effective_configuration, observations, exclusions, states),
             manual_overrides=frozenset(observations["manual_ac"]),
             window_resume_holds=holds, window_opened=opened,
             ac_owners=observations["ac_owners"],
@@ -1732,6 +2288,7 @@ class Controller:
             if self._runtime.transition_monitor.issues:
                 self._halt("Transition tracking requires review; control stopped")
                 return
+        await self._expire_timed_modes()
         async with self._runtime.lock:
             if generation != self._generation or not self._enabled:
                 return
@@ -1768,7 +2325,10 @@ class Controller:
             if away != self._away_active:
                 self._runtime.action_history.record_away_decision(occupancy_state.entity_id, away, dt_util.utcnow())
                 self._away_active = away
-        plan = self._plan(configuration, exclusions, observations, states, self._manual_modes)
+        plan = self._plan(
+            configuration, exclusions, observations, states,
+            self._manual_modes, self._ac_settings,
+        )
         planned = set(plan.actions)
         self._sent = {action: at for action, at in self._sent.items() if action in planned}
         self.issues = list(plan.issues) + [
@@ -1794,22 +2354,25 @@ class Controller:
             latest = {state.entity_id: state for state in self._hass.states.async_all()}
             if self.target_action_held(action, configuration, observations, latest):
                 return False
-            return action in self._plan(configuration, exclusions, observations, latest, self._manual_modes).actions
+            return action in self._plan(
+                configuration, exclusions, observations, latest,
+                self._manual_modes, self._ac_settings,
+            ).actions
 
-        for action in plan.actions:
+        async def execute(action: Action) -> bool:
             if not self._enabled or generation != self._generation:
-                break
+                return False
             if action.entity_id in self._recovery_holds:
-                continue
+                return True
             if self.target_action_held(action, configuration, observations, states):
-                continue
+                return True
             delay = _RETRY_SECONDS - (self._hass.loop.time() - self._sent.get(action, float("-inf")))
             if delay > 0:
                 self._schedule_retry(delay)
-                continue
+                return True
             recovery = action.operation == "recover_radiator"
             if recovery and self._recovery_holds:
-                continue
+                return True
             if recovery:
                 await self._runtime.handover.async_mark_recovery(action.entity_id)
             try:
@@ -1820,7 +2383,7 @@ class Controller:
                 if recovery:
                     self._recovery_holds.add(action.entity_id)
                 self._dirty = False
-                return
+                return False
             if recovery and result is not ExecutionResult.RECOVERY_INTERRUPTED:
                 await self._runtime.handover.async_clear_recovery(action.entity_id)
             if result is ExecutionResult.COMPLETED:
@@ -1829,6 +2392,30 @@ class Controller:
                 self._recovery_holds.add(action.entity_id)
                 self.last_error = f"{action.entity_id}: recovery was interrupted; review before resuming"
                 _LOGGER.warning("%s", self.last_error)
+            return True
+
+        async def execute_unit(actions: list[Action]) -> bool:
+            for action in actions:
+                if not await execute(action):
+                    return False
+            return True
+
+        ac_entities = {room["ac"] for room in configuration["rooms"] if room.get("ac")}
+        index = 0
+        while index < len(plan.actions):
+            action = plan.actions[index]
+            if action.entity_id not in ac_entities:
+                if not await execute(action):
+                    return
+                index += 1
+                continue
+            units: dict[str, list[Action]] = {}
+            while index < len(plan.actions) and plan.actions[index].entity_id in ac_entities:
+                action = plan.actions[index]
+                units.setdefault(action.entity_id, []).append(action)
+                index += 1
+            if not all(await asyncio.gather(*(execute_unit(actions) for actions in units.values()))):
+                return
         self._sent = {
             action: at for action, at in self._sent.items()
             if self._hass.loop.time() - at < timedelta(minutes=5).total_seconds()

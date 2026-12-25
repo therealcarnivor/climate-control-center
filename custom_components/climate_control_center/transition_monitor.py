@@ -9,7 +9,7 @@ from typing import Any, TYPE_CHECKING
 
 from homeassistant.const import EVENT_STATE_CHANGED
 from homeassistant.core import (
-    Event, EventStateChangedData, EventStateReportedData, HomeAssistant, State, callback,
+    Context, Event, EventStateChangedData, EventStateReportedData, HomeAssistant, State, callback,
 )
 from homeassistant.helpers.event import async_track_state_report_event
 from homeassistant.util import dt as dt_util
@@ -161,8 +161,15 @@ class TransitionMonitor:
 
     @callback
     def _state_reported(self, event: Event[EventStateReportedData]) -> None:
-        if event.context.user_id is not None and event.time_fired >= self._configured_at:
+        if (
+            event.context.user_id is not None and event.time_fired >= self._configured_at
+            and not self._ac_setting_context(event.context)
+        ):
             self._enqueue("reported", (event.data["entity_id"], event.time_fired))
+
+    def _ac_setting_context(self, context: Context) -> bool:
+        controller = self._runtime.controller
+        return controller is not None and controller.owns_ac_setting_context(context)
 
     @callback
     def _enqueue(self, kind: str, payload: Any) -> None:
@@ -339,7 +346,11 @@ class TransitionMonitor:
                             room[device], entity_id, new.state, new.last_updated, exclusions,
                             observed_end=room[device] in ended,
                         )
-            if entity_id in (room.get("radiator"), room.get("ac")) and new.context.user_id is not None:
+            if (
+                entity_id in (room.get("radiator"), room.get("ac"))
+                and new.context.user_id is not None
+                and not self._ac_setting_context(new.context)
+            ):
                 record = exclusions.get(entity_id)
                 excluded = record is not None and datetime.fromisoformat(record["created_at"]) <= new.last_updated
                 keep_manual = manual_ac == entity_id and not (

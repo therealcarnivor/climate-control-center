@@ -25,6 +25,7 @@ _ROOM_ENTITIES = {
     "override": ("input_boolean",),
     "window": ("binary_sensor",),
 }
+AC_START_SETTINGS = ("fan_mode", "swing_mode", "swing_horizontal_mode")
 
 
 def _entity(value: Any, domains: tuple[str, ...], field: str) -> str:
@@ -89,7 +90,7 @@ def validate_configuration(value: Any) -> dict[str, Any]:
     result["rooms"] = []
     devices: set[str] = set()
     for index, room in enumerate(rooms):
-        if not isinstance(room, dict) or set(room) - {*_ROOM_ENTITIES, "name", "area_id", "ac_system"}:
+        if not isinstance(room, dict) or set(room) - {*_ROOM_ENTITIES, *AC_START_SETTINGS, "name", "area_id", "ac_system"}:
             raise ValueError(f"rooms[{index}] has invalid fields")
         name = room.get("name")
         if not isinstance(name, str) or not name.strip():
@@ -117,6 +118,15 @@ def validate_configuration(value: Any) -> dict[str, Any]:
         for field in ("ac_boost", "override"):
             if item.get(field) and not item.get("ac"):
                 raise ValueError(f"rooms[{index}].{field} requires AC")
+        for field in AC_START_SETTINGS:
+            setting = room.get(field)
+            if setting in (None, ""):
+                continue
+            if not isinstance(setting, str) or not setting.strip():
+                raise ValueError(f"rooms[{index}].{field} must be a nonempty string")
+            if not item.get("ac"):
+                raise ValueError(f"rooms[{index}].{field} requires AC")
+            item[field] = setting
         if room.get("area_id") not in (None, ""):
             if not isinstance(room["area_id"], str):
                 raise ValueError(f"rooms[{index}].area_id must be a string")

@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Climate Control Center",
-        "description": "Configuration preview only. This unfinished integration does not control any equipment. Keep your existing automations enabled."
+        "description": "Configuration-only setup entry. Open Setup from the Climate Control Center card to configure, preview, and opt in to live control. Keep existing equipment automations enabled until takeover is reviewed and confirmed."
       }
     },
     "abort": {

@@ -33,6 +33,96 @@ function click(card, dataset) {
   return card._click({ target: { closest: () => ({ dataset, disabled: false }) } });
 }
 
+test("area radiator and AC cards share readable window status without hiding unavailable readings", () => {
+  const card = makeCard();
+  const room = {
+    radiator: "climate.radiator", ac: "climate.ac", window: "binary_sensor.window",
+    running: "sensor.running", override: "input_boolean.override",
+  };
+  card._hass.states["sensor.running"] = { state: "idle", attributes: {} };
+  card._hass.states["input_boolean.override"] = { state: "off", attributes: {} };
+  for (const [state, expected] of [["on", "Open"], ["off", "Closed"], ["unknown", "unknown"], ["unavailable", "unavailable"]]) {
+    card._hass.states[room.window] = { state, attributes: {} };
+    for (const kind of ["heat", "ac"]) {
+      const html = card._control(room, kind);
+      assert.match(html, new RegExp(`data-action="more" data-id="binary_sensor.window"><span>Window</span><b>${expected}</b>`));
+      assert.match(html, kind === "heat" ? /Running state<\/span><b>idle/ : /Manual override<\/span><b>off/);
+    }
+  }
+  assert.doesNotMatch(card._control({ ...room, window: undefined }, "heat"), /<span>Window<\/span>/);
+});
+
+test("AC manual override end picker saves and removes a one-off time", async () => {
+  const card = makeCard(), calls = [];
+  const room = { ac: "climate.ac", override: "input_boolean.override" };
+  card._hass.config = { time_zone: "UTC" };
+  card._hass.states[room.override] = { state: "on", attributes: {} };
+  card._controlOverrides = { [room.ac]: { paused: false, manual: true, timed_available: true, until: null } };
+  card._hass.callWS = async (message) => {
+    calls.push(message);
+    return { until: message.time ? "2026-12-25T06:00:00+00:00" : null };
+  };
+  assert.match(card._control(room, "ac"), /Manual override stops at/);
+  await click(card, { action: "override-end-open", id: room.ac });
+  assert.match(card._overrideDialog(), /step="5"/);
+  card._change({ target: { dataset: { overrideTime: "" }, value: "06:03" } });
+  assert.equal(card._overrideEditor.invalid, true);
+  card._change({ target: { dataset: { overrideTime: "" }, value: "06:00" } });
+  await click(card, { action: "override-end-save" });
+  assert.equal(calls[0].entity_id, room.ac);
+  assert.equal(calls[0].time, "06:00");
+  assert.equal(card._controlOverrides[room.ac].until, "2026-12-25T06:00:00+00:00");
+  await click(card, { action: "override-end-open", id: room.ac });
+  await click(card, { action: "override-end-remove" });
+  assert.equal(calls[1].time, null);
+  assert.equal(card._controlOverrides[room.ac].until, null);
+  card._controlOverrides[room.ac].timed_available = false;
+  assert.doesNotMatch(card._control(room, "ac"), /Manual override stops at/);
+});
+
+test("area setup groups details and discovers AC action choices from HA", async () => {
+  const card = makeCard(), saves = [];
+  card._hass.areas = {};
+  const room = {
+    name: "Study", ac: "climate.study", ac_target: "input_number.study",
+    sensor: "sensor.study", fan_mode: "auto", swing_horizontal_mode: "old",
+  };
+  card._hass.states["climate.study"] = { state: "off", attributes: {
+    fan_mode: "low", fan_modes: ["auto", "low", "<custom>"],
+    swing_modes: ["off", "vertical"], swing_horizontal_modes: ["off", "left"],
+  } };
+  card._hass.callWS = async (message) => {
+    if (message.type === "climate_control_center/configuration/save") {
+      saves.push(message);
+      return { revision: 2, configuration: message.configuration };
+    }
+    return { revision: saves.length ? 2 : 1, configuration: {
+      rooms: [room], systems: [], occupancy: "input_boolean.home", ac_schedule: "schedule.ac",
+    }, exclusions: {}, automations: [], control_status: { enabled: false } };
+  };
+  await card._openSetup();
+  await click(card, { action: "setup-tab", tab: "rooms" });
+  const html = card.shadowRoot.innerHTML;
+  assert.match(html, /aria-label="General Area details"/);
+  assert.match(html, /aria-label="Radiator"/);
+  assert.match(html, /aria-label="AC"/);
+  assert.match(html, /value="auto" selected/);
+  assert.match(html, /value="vertical"/);
+  assert.match(html, /value="left"/);
+  assert.match(html, /value="old" selected>old \(unavailable\)/);
+  assert.match(html, /&lt;custom&gt;/);
+  assert.match(html, /Current: low/);
+  assert.match(html, /Leave unchanged/);
+  card._change({ target: { dataset: { setupScope: "rooms", field: "swing_mode", index: "0" }, value: "vertical" } });
+  await card._saveSetup();
+  assert.equal(saves[0].configuration.rooms[0].swing_mode, "vertical");
+  card._change({ target: { dataset: { setupScope: "rooms", field: "ac", index: "0" }, value: "climate.other" } });
+  for (const field of ["fan_mode", "swing_mode", "swing_horizontal_mode"]) {
+    assert.equal(card._setup.draft.rooms[0][field], undefined);
+  }
+  assert.match(card.shadowRoot.innerHTML, /No supported options reported by Home Assistant/);
+});
+
 test("preview hides entity IDs in tooltips and colors equipment by snapshot HVAC status", () => {
   const card = makeCard();
   const draft = {
@@ -122,6 +212,57 @@ test("preview displays and refreshes history without running live preview", asyn
   await click(card, { action: "setup-refresh-action-history" });
   assert.match(card.shadowRoot.innerHTML, /History refresh failed: offline · Showing last successful history/);
   assert.match(card.shadowRoot.innerHTML, /input_boolean\.occupied/);
+  await click(card, { action: "setup-close" });
+});
+
+test("recent history filters combine displayed type and outcome and survive refresh", async () => {
+  const card = makeCard(), calls = [];
+  const entries = [
+    { mode: "state", status: "changed", entity_id: "state.entry", operation: "state" },
+    { mode: "external", status: "observed", entity_id: "outside.entry", operation: "state" },
+    { mode: "live", status: "attempted", entity_id: "live.entry", operation: "state" },
+    { mode: "live", status: "failed", entity_id: "failed.entry", operation: "state" },
+  ];
+  card._hass.callWS = async (message) => {
+    calls.push(message.type);
+    if (message.type === "climate_control_center/configuration") return {
+      revision: 1, configuration: { rooms: [], systems: [] }, exclusions: {},
+      control_status: { enabled: false }, automations: [],
+    };
+    if (message.type === "climate_control_center/action_history") return { action_history: entries };
+    throw new Error(`Unexpected ${message.type}`);
+  };
+  await click(card, { action: "setup-open" });
+  await click(card, { action: "setup-tab", tab: "preview" });
+  assert.match(card.shadowRoot.innerHTML, /data-history-filter="mode"/);
+  assert.match(card.shadowRoot.innerHTML, /data-history-filter="status"/);
+  assert.match(card.shadowRoot.innerHTML, /state\.entry/);
+  assert.match(card.shadowRoot.innerHTML, /live\.entry/);
+
+  const callsBeforeFilter = calls.length;
+  card._change({ target: { dataset: { historyFilter: "status" }, value: "observed" } });
+  assert.match(card.shadowRoot.innerHTML, /state\.entry/);
+  assert.match(card.shadowRoot.innerHTML, /outside\.entry/);
+  assert.doesNotMatch(card.shadowRoot.innerHTML, /live\.entry/);
+  card._change({ target: { dataset: { historyFilter: "mode" }, value: "state" } });
+  assert.match(card.shadowRoot.innerHTML, /state\.entry/);
+  assert.doesNotMatch(card.shadowRoot.innerHTML, /outside\.entry/);
+  assert.equal(calls.length, callsBeforeFilter);
+  assert.equal(card._setupDirty(), false);
+  await click(card, { action: "setup-refresh-action-history" });
+  assert.match(card.shadowRoot.innerHTML, /value="state" selected/);
+  assert.match(card.shadowRoot.innerHTML, /value="observed" selected/);
+  assert.doesNotMatch(card.shadowRoot.innerHTML, /outside\.entry/);
+
+  card._change({ target: { dataset: { historyFilter: "mode" }, value: "live" } });
+  assert.match(card.shadowRoot.innerHTML, /No actions match the selected filters/);
+  card._change({ target: { dataset: { historyFilter: "status" }, value: "attempted" } });
+  assert.match(card.shadowRoot.innerHTML, /live\.entry/);
+  assert.doesNotMatch(card.shadowRoot.innerHTML, /failed\.entry/);
+  card._change({ target: { dataset: { historyFilter: "mode" }, value: "" } });
+  card._change({ target: { dataset: { historyFilter: "status" }, value: "" } });
+  assert.match(card.shadowRoot.innerHTML, /outside\.entry/);
+  assert.match(card.shadowRoot.innerHTML, /failed\.entry/);
   await click(card, { action: "setup-close" });
 });
 
@@ -420,6 +561,40 @@ test("setup saves the shared configuration for the dashboard and preview", async
   assert.match(card.shadowRoot.innerHTML, /existing automations/i);
 });
 
+test("new installations can find helper guidance and enable control without old automations", async () => {
+  const card = makeCard(), calls = [];
+  let enabled = false;
+  const configuration = {
+    occupancy: "input_boolean.home", heating_schedule: "schedule.heat",
+    rooms: [{ name: "Study", radiator: "climate.study", heat_target: "input_number.study" }], systems: [],
+  };
+  card._hass.callWS = async (message) => {
+    calls.push(message);
+    if (message.type === "climate_control_center/configuration") return {
+      revision: 1, configuration, exclusions: {}, automations: [],
+      automation_selection: { revision: 0, automations: [] },
+      control_status: { enabled }, handover: { active: enabled, legacy: [] },
+    };
+    if (message.type === "climate_control_center/control/takeover") {
+      enabled = true;
+      return { control_status: { enabled } };
+    }
+    throw new Error(`Unexpected ${message.type}`);
+  };
+  await click(card, { action: "setup-open" });
+  assert.match(card.shadowRoot.innerHTML, /Helper setup guide/);
+  assert.match(card.shadowRoot.innerHTML, /Copy dashboard setup is optional/);
+  await click(card, { action: "setup-tab", tab: "control" });
+  assert.match(card.shadowRoot.innerHTML, /leave the selection empty/i);
+  assert.doesNotMatch(card.shadowRoot.innerHTML, /data-action="control-takeover" disabled/);
+  await click(card, { action: "control-takeover" });
+  const takeover = calls.find((message) => message.type === "climate_control_center/control/takeover");
+  assert.equal(takeover.automations.length, 0);
+  assert.equal(card._setup.controlStatus.enabled, true);
+  assert.match(card.shadowRoot.innerHTML, /Controller active/);
+  assert.match(card.shadowRoot.innerHTML, /Do not run competing automations/);
+});
+
 test("setup preserves unsaved edits on conflict and clears removed multisplit assignments", async () => {
   const card = makeCard();
   card._hass.callWS = async (message) => {
@@ -490,7 +665,7 @@ test("setup does not describe active or unknown control as simulation", async ()
     control_status: { enabled: true, recovery_required: false },
   });
   await click(card, { action: "setup-open" });
-  assert.match(card.shadowRoot.innerHTML, /Experimental controller active/);
+  assert.match(card.shadowRoot.innerHTML, /Controller active/);
   assert.doesNotMatch(card.shadowRoot.innerHTML, /Keep your existing automations enabled/);
   card._hass.callWS = async () => ({ revision: 1, configuration: { systems: [], rooms: [] } });
   await click(card, { action: "setup-open" });
@@ -511,7 +686,7 @@ test("setup shows an outside-command pause and controller issues on the preview 
   await click(card, { action: "setup-open" });
   card._setup.tab = "preview";
   card._render();
-  assert.match(card.shadowRoot.innerHTML, /Experimental controller paused/);
+  assert.match(card.shadowRoot.innerHTML, /Controller paused/);
   assert.match(card.shadowRoot.innerHTML, /automatic equipment control is paused/);
   assert.match(card.shadowRoot.innerHTML, /Open the Control tab to review it/);
   assert.match(card.shadowRoot.innerHTML, /number\.set_value/);
@@ -541,6 +716,165 @@ test("pending outside targets are shown without claiming global pause", async ()
   card._setup.tab = "control";
   card._render();
   assert.match(card.shadowRoot.innerHTML, /Review outside command/);
+});
+
+test("in-card target review shows requested and reported values and confirms either choice", async () => {
+  const oldConfirm = context.confirm;
+  context.confirm = () => { throw new Error("Outside review must not use a browser prompt"); };
+  try {
+    for (const resolution of ["retry", "reported"]) {
+      const card = makeCard(), calls = [];
+      const pending = { value: 17, at: "2026-01-05T12:05:00Z", source: "climate.room" };
+      let status = { enabled: true, external_review_required: false, pending_modes: {}, pending_targets: { "input_number.room": pending } };
+      card._hass.states["climate.room"] = { state: "heat", attributes: { temperature: 21 } };
+      card._hass.callWS = async (message) => {
+        calls.push(message);
+        if (message.type === "climate_control_center/configuration") return {
+          revision: 1, configuration: { systems: [], rooms: [] }, control_status: status,
+          handover: { active: true, legacy: [] }, exclusions: {}, automations: [],
+        };
+        if (message.type === "climate_control_center/control/resolve_target") {
+          status = { ...status, pending_targets: {} };
+          return { control_status: status };
+        }
+        throw new Error(`Unexpected ${message.type}`);
+      };
+      await click(card, { action: "setup-open" });
+      card._setup.tab = "control";
+      await click(card, { action: "control-review" });
+      assert.match(card.shadowRoot.innerHTML, /Requested: <strong>17<\/strong> · Reported: <strong>21<\/strong>/);
+      assert.match(card.shadowRoot.innerHTML, /Retry requested target/);
+      assert.match(card.shadowRoot.innerHTML, /Use reported target/);
+      await click(card, { action: "control-review-choice", id: "input_number.room", kind: resolution });
+      assert.match(card.shadowRoot.innerHTML, /Confirm target choice/);
+      await click(card, { action: "control-review-cancel" });
+      assert.equal(calls.some((call) => call.type.endsWith("/resolve_target")), false);
+      await click(card, { action: "control-review-choice", id: "input_number.room", kind: resolution });
+      await click(card, { action: "control-review-resolve" });
+      const request = calls.find((call) => call.type.endsWith("/resolve_target"));
+      assert.equal(request.confirmed, true);
+      assert.equal(request.entity_id, "input_number.room");
+      assert.deepEqual({ ...request.expected }, pending);
+      assert.equal(request.reported, 21);
+      assert.equal(request.resolution, resolution);
+      assert.match(card.shadowRoot.innerHTML, /No outside commands are awaiting review/);
+    }
+  } finally {
+    context.confirm = oldConfirm;
+  }
+});
+
+test("in-card review disables target choices when reported value is unavailable", async () => {
+  const card = makeCard();
+  card._hass.callWS = async () => ({
+    revision: 1, configuration: { systems: [], rooms: [] }, handover: { active: true, legacy: [] },
+    control_status: { enabled: true, pending_targets: { "input_number.room": { value: 17, at: "now", source: "climate.room" } } },
+  });
+  await click(card, { action: "setup-open" });
+  card._setup.tab = "control";
+  await click(card, { action: "control-review" });
+  assert.match(card.shadowRoot.innerHTML, /Reported: <strong>Unavailable<\/strong>/);
+  assert.match(card.shadowRoot.innerHTML, /data-kind="retry" disabled/);
+  assert.match(card.shadowRoot.innerHTML, /data-kind="reported" disabled/);
+});
+
+test("failed target choices refresh the review when a helper command pauses control", async () => {
+  for (const resolution of ["retry", "reported"]) {
+    const card = makeCard(), calls = [];
+    const pending = { value: 17, at: "now", source: "climate.room" };
+    let status = { enabled: true, pending_modes: {}, pending_targets: { "input_number.room": pending } };
+    card._hass.states["climate.room"] = { state: "heat", attributes: { temperature: 16.5 } };
+    card._hass.callWS = async (message) => {
+      calls.push(message);
+      if (message.type === "climate_control_center/configuration") return {
+        revision: 1, configuration: { systems: [], rooms: [] }, handover: { active: true, legacy: [] },
+        control_status: status, exclusions: {}, automations: [],
+      };
+      if (message.type === "climate_control_center/control/resolve_target") {
+        if (status.external_review_required) throw new Error("Review outside commands before resolving targets");
+        status = { ...status, pending_targets: {} };
+        return { control_status: status };
+      }
+      if (message.type === "climate_control_center/control/review_command") {
+        assert.equal(message.review_kind, "external");
+        assert.equal(message.expected_commands[0].service, "input_number.decrement");
+        status = { ...status, external_review_required: false, external_commands: [] };
+        return { control_status: status };
+      }
+      throw new Error(`Unexpected ${message.type}`);
+    };
+    await click(card, { action: "setup-open" });
+    card._setup.tab = "control";
+    await click(card, { action: "control-review" });
+    await click(card, { action: "control-review-choice", id: "input_number.room", kind: resolution });
+    status = { ...status, external_review_required: true,
+      external_commands: [{ at: "later", service: "input_number.decrement", targets: "entity_id: input_number.room" }] };
+    await click(card, { action: "control-review-resolve" });
+    const panel = card.shadowRoot.innerHTML.split('<section class="control-review"')[1];
+    assert.match(panel, /Review outside commands before resolving targets/);
+    assert.match(panel, /input_number\.decrement/);
+    assert.match(panel, /data-kind="retry" disabled/);
+    assert.match(panel, /data-kind="reported" disabled/);
+    assert.doesNotMatch(panel, /Confirm target choice/);
+    await click(card, { action: "control-review-confirm" });
+    await click(card, { action: "control-review-choice", id: "input_number.room", kind: resolution });
+    await click(card, { action: "control-review-resolve" });
+    assert.equal(calls.filter((call) => call.type.endsWith("/resolve_target")).length, 2);
+    assert.match(card.shadowRoot.innerHTML, /No outside commands are awaiting review/);
+  }
+});
+
+test("failed target choices remove a review that was already resolved", async () => {
+  const card = makeCard();
+  let status = { enabled: true, pending_targets: { "input_number.room": { value: 17, at: "now" } } };
+  card._hass.states["input_number.room"] = { state: "17", attributes: {} };
+  card._hass.callWS = async (message) => {
+    if (message.type === "climate_control_center/configuration") return {
+      revision: 1, configuration: { systems: [], rooms: [] }, handover: { active: true, legacy: [] },
+      control_status: status,
+    };
+    status = { enabled: true, pending_targets: {} };
+    throw new Error("There are no target changes ready for review");
+  };
+  await click(card, { action: "setup-open" });
+  card._setup.tab = "control";
+  await click(card, { action: "control-review" });
+  await click(card, { action: "control-review-choice", id: "input_number.room", kind: "reported" });
+  await click(card, { action: "control-review-resolve" });
+  assert.match(card.shadowRoot.innerHTML, /No outside commands are awaiting review/);
+  assert.doesNotMatch(card.shadowRoot.innerHTML, /Confirm target choice|data-kind="reported"/);
+  assert.match(card.shadowRoot.innerHTML, /There are no target changes ready for review/);
+});
+
+test("in-card review confirms the displayed outside-command snapshot first", async () => {
+  const card = makeCard(), calls = [];
+  let status = {
+    enabled: true, external_review_required: true,
+    external_commands: [{ at: "now", service: "climate.set_hvac_mode", targets: "entity_id: climate.room" }],
+    pending_modes: {}, pending_targets: { "input_number.room": { value: 17, at: "now", source: "climate.room" } },
+  };
+  card._hass.states["climate.room"] = { state: "heat", attributes: { temperature: 21 } };
+  card._hass.callWS = async (message) => {
+    calls.push(message);
+    if (message.type === "climate_control_center/configuration") return {
+      revision: 1, configuration: { systems: [], rooms: [] }, handover: { active: true, legacy: [] },
+      control_status: status, exclusions: {}, automations: [],
+    };
+    if (message.type === "climate_control_center/control/review_command") {
+      status = { ...status, external_review_required: false, external_commands: [] };
+      return { control_status: status };
+    }
+    throw new Error(`Unexpected ${message.type}`);
+  };
+  await click(card, { action: "setup-open" });
+  card._setup.tab = "control";
+  await click(card, { action: "control-review" });
+  assert.match(card.shadowRoot.innerHTML, /data-kind="retry" disabled/);
+  await click(card, { action: "control-review-confirm" });
+  const request = calls.find((call) => call.type.endsWith("/review_command"));
+  assert.equal(request.review_kind, "external");
+  assert.equal(request.expected_commands[0].service, "climate.set_hvac_mode");
+  assert.doesNotMatch(card.shadowRoot.innerHTML, /data-kind="retry" disabled/);
 });
 
 test("handover selects only explicitly checked automations and reports restoration", async () => {
@@ -592,7 +926,7 @@ test("handover selects only explicitly checked automations and reports restorati
   assert.match(card.shadowRoot.innerHTML, /data-action="control-takeover" disabled/);
   await click(card, { action: "control-save-selection" });
   await click(card, { action: "control-takeover" });
-  assert.match(card.shadowRoot.innerHTML, /Experimental controller active/);
+  assert.match(card.shadowRoot.innerHTML, /Controller active/);
   card._setup.draft.test = "unsaved";
   await click(card, { action: "control-stop" });
   assert.equal(enabled, false);
@@ -706,12 +1040,20 @@ test("active schedule pause uses the live endpoint and clearly describes its beh
   };
   await click(card, { action: "setup-open" });
   await click(card, { action: "setup-tab", tab: "preview" });
+  assert.match(card.shadowRoot.innerHTML, /data-action="setup-toggle-pauses" aria-expanded="false"/);
+  assert.match(card.shadowRoot.innerHTML, /id="setup-schedule-pauses" hidden/);
+  await click(card, { action: "setup-toggle-pauses" });
+  assert.match(card.shadowRoot.innerHTML, /data-action="setup-toggle-pauses" aria-expanded="true"/);
+  assert.doesNotMatch(card.shadowRoot.innerHTML, /id="setup-schedule-pauses" hidden/);
   assert.match(card.shadowRoot.innerHTML, /without turning the device off/);
   assert.match(card.shadowRoot.innerHTML, /Boosts still work/);
   await click(card, { action: "setup-exclusion", id: "climate.rad" });
   assert.equal(messages.at(-1).type, "climate_control_center/control/pause");
   assert.equal(messages.at(-1).paused, true);
   assert.match(card.shadowRoot.innerHTML, /Resume schedule/);
+  assert.match(card.shadowRoot.innerHTML, /data-action="setup-toggle-pauses" aria-expanded="true"/);
+  await click(card, { action: "setup-toggle-pauses" });
+  assert.match(card.shadowRoot.innerHTML, /id="setup-schedule-pauses" hidden/);
 });
 
 test("removing a device also removes its dependent helper selections", async () => {
@@ -820,6 +1162,155 @@ test("invalid or overlapping schedule blocks cannot be saved", async () => {
   await assert.rejects(() => card._saveSchedule(), /cannot overlap/);
 });
 
+test("schedule sliders and touch buttons edit times without losing block data", async () => {
+  const card = makeCard();
+  card._tab = "schedules";
+  card._schedule = { id: "test", name: "Test", monday: [
+    { from: "06:12:34", to: "23:59:59", data: { preset: "warm" } },
+  ] };
+  const original = JSON.parse(JSON.stringify(card._schedule)), messages = [];
+  card._scheduleSnapshot = JSON.stringify(original);
+  card._hass.callWS = async (message) => {
+    messages.push(message);
+    if (message.type === "schedule/list") return [original];
+    return {};
+  };
+  await click(card, { action: "schedule-day", day: "monday" });
+  card._render();
+  assert.match(card.shadowRoot.innerHTML, /type="range" min="0" max="1435" step="5" value="370"/);
+  assert.match(card.shadowRoot.innerHTML, /aria-valuetext="06:10"/);
+  assert.match(card.shadowRoot.innerHTML, /value="06:12"/);
+  assert.match(card.shadowRoot.innerHTML, /aria-label="monday period 1 start 5 minutes earlier"/);
+  assert.equal(card._schedule.monday[0].from, "06:12:34");
+  let accessible, rendered = false;
+  const text = {};
+  const slider = {
+    dataset: { scheduleSlider: "", day: "monday", index: "0", field: "from" },
+    value: "405", setAttribute: (_key, value) => { accessible = value; },
+    closest: () => ({ querySelector: () => text }),
+  };
+  card._render = () => { rendered = true; };
+  card._setupInput({ target: slider });
+  assert.equal(rendered, false);
+  assert.equal(card._schedule.monday[0].from, "06:45:00");
+  assert.equal(text.value, "06:45");
+  assert.equal(accessible, "06:45");
+  card._change({ target: slider });
+  let sliderLabel;
+  const typedSlider = { max: "1435", setAttribute: (_key, value) => { sliderLabel = value; } };
+  card._change({ target: {
+    dataset: { day: "monday", index: "0", field: "from" }, value: "06:47",
+    closest: () => ({ querySelector: () => typedSlider }),
+  } });
+  assert.equal(card._schedule.monday[0].from, "06:47:00");
+  assert.equal(typedSlider.value, "405");
+  assert.equal(sliderLabel, "06:45");
+  card._setupInput({ target: slider });
+  await click(card, { action: "schedule-adjust", day: "monday", index: "0", field: "from", delta: "-5" });
+  assert.equal(card._schedule.monday[0].from, "06:40:00");
+  card._schedule.monday[0].from = "00:02:00";
+  await click(card, { action: "schedule-adjust", day: "monday", index: "0", field: "from", delta: "-5" });
+  assert.equal(card._schedule.monday[0].from, "00:00:00");
+  await click(card, { action: "schedule-adjust", day: "monday", index: "0", field: "to", delta: "5" });
+  assert.equal(card._schedule.monday[0].to, "24:00:00");
+  assert.equal(card._schedule.monday[0].data.preset, "warm");
+  await card._saveSchedule();
+  const saved = messages.find((message) => message.type === "schedule/update");
+  assert.equal(saved.monday[0].from, "00:00:00");
+  assert.equal(saved.monday[0].to, "24:00:00");
+  assert.equal(saved.monday[0].data.preset, "warm");
+});
+
+test("schedule accordion opens one day at a time without discarding changes", async () => {
+  const card = makeCard();
+  card._tab = "schedules";
+  card._schedule = { monday: [{ from: "06:12:34", to: "09:00:00", data: { preset: "warm" } }], tuesday: [] };
+  card._render();
+  assert.doesNotMatch(card.shadowRoot.innerHTML, /data-schedule-slider/);
+  await click(card, { action: "schedule-day", day: "monday" });
+  assert.match(card.shadowRoot.innerHTML, /data-day="monday" aria-expanded="true"/);
+  assert.match(card.shadowRoot.innerHTML, /data-schedule-slider data-day="monday"/);
+  assert.equal(card._schedule.monday[0].from, "06:12:34");
+  await click(card, { action: "schedule-adjust", day: "monday", index: "0", field: "from", delta: "5" });
+  await click(card, { action: "schedule-day", day: "tuesday" });
+  assert.match(card.shadowRoot.innerHTML, /data-day="monday" aria-expanded="false"/);
+  assert.match(card.shadowRoot.innerHTML, /data-day="tuesday" aria-expanded="true"/);
+  assert.doesNotMatch(card.shadowRoot.innerHTML, /data-schedule-slider data-day="monday"/);
+  assert.equal(card._schedule.monday[0].from, "06:17:00");
+  assert.equal(card._schedule.monday[0].data.preset, "warm");
+  await click(card, { action: "add-block", day: "tuesday" });
+  assert.match(card.shadowRoot.innerHTML, /data-schedule-slider data-day="tuesday"/);
+  await click(card, { action: "schedule-day", day: "tuesday" });
+  assert.doesNotMatch(card.shadowRoot.innerHTML, /aria-expanded="true"/);
+  assert.equal(card._schedule.tuesday[0].from, "09:00:00");
+});
+
+test("schedule cancel discards the draft without calling Home Assistant", async () => {
+  const card = makeCard(), calls = [];
+  card._tab = "schedules";
+  card._hass.callWS = async (message) => { calls.push(message); };
+  card._schedule = { id: "test", monday: [{ from: "06:00:00", to: "09:00:00" }] };
+  card._scheduleSnapshot = JSON.stringify(card._schedule);
+  card._schedule.monday[0].from = "07:00:00";
+  card._scheduleDay = "monday";
+  card._error = "Invalid schedule";
+  card._render();
+  assert.match(card.shadowRoot.innerHTML, /data-action="cancel-schedule"[^>]*>Cancel changes<\/button><button class="primary" data-action="save-schedule"/);
+  await click(card, { action: "cancel-schedule" });
+  assert.equal(card._schedule, null);
+  assert.equal(card._scheduleDay, null);
+  assert.equal(card._error, "");
+  assert.equal(card._tab, "schedules");
+  assert.deepEqual(calls, []);
+  assert.match(card.shadowRoot.innerHTML, /data-action="load-schedule"/);
+});
+
+test("leaving a dirty schedule uses an in-card confirmation and keeps or discards edits", async () => {
+  const oldConfirm = context.confirm;
+  context.confirm = () => { throw new Error("Schedule navigation must not use a browser prompt"); };
+  try {
+    for (const destination of [
+      { action: "tab", tab: "home" },
+      { action: "schedule-kind", kind: "ac" },
+      { action: "setup-open" },
+    ]) {
+      const card = makeCard();
+      card._tab = "schedules";
+      card._schedule = { id: "test", monday: [{ from: "06:00:00", to: "09:00:00" }] };
+      card._scheduleSnapshot = JSON.stringify(card._schedule);
+      card._schedule.monday[0].from = "07:00:00";
+      let opened = false;
+      card._openSetup = async () => { opened = true; };
+      await click(card, { action: "tab", tab: "schedules" });
+      await click(card, { action: "schedule-kind", kind: "heating" });
+      assert.equal(card._schedule.monday[0].from, "07:00:00");
+      await click(card, destination);
+      assert.match(card.shadowRoot.innerHTML, /role="dialog" aria-modal="true"[^>]*aria-labelledby="schedule-confirm-title"/);
+      assert.equal(card._tab, "schedules");
+      assert.equal(card._scheduleKind, "heating");
+      assert.equal(opened, false);
+      await click(card, { action: "schedule-keep-editing" });
+      assert.equal(card._schedule.monday[0].from, "07:00:00");
+      assert.equal(card._scheduleExit, null);
+      await click(card, destination);
+      await click(card, { action: "schedule-discard-leave" });
+      assert.equal(card._schedule, null);
+      if (destination.action === "tab") assert.equal(card._tab, "home");
+      if (destination.action === "schedule-kind") assert.equal(card._scheduleKind, "ac");
+      if (destination.action === "setup-open") assert.equal(opened, true);
+    }
+    const unchanged = makeCard();
+    unchanged._tab = "schedules";
+    unchanged._schedule = { id: "test", monday: [] };
+    unchanged._scheduleSnapshot = JSON.stringify(unchanged._schedule);
+    await click(unchanged, { action: "tab", tab: "home" });
+    assert.equal(unchanged._tab, "home");
+    assert.equal(unchanged._scheduleExit, null);
+  } finally {
+    context.confirm = oldConfirm;
+  }
+});
+
 test("weekly current-time marker uses Home Assistant's time zone and updates without rerendering edits", () => {
   const card = makeCard();
   const RealDate = Date;
@@ -831,19 +1322,30 @@ test("weekly current-time marker uses Home Assistant's time zone and updates wit
   try {
     assert.match(card._scheduleView(), /week-now-marker" style="left:97\.91666666666666%"/);
     assert.match(card._scheduleView(), /Now · Sat 23:30/);
+    assert.match(card._scheduleView(), /data-weekday="saturday" aria-current="date"/);
+    assert.equal((card._scheduleView().match(/aria-current="date"/g) || []).length, 1);
     const marker = { style: {} }, label = { textContent: "" };
+    const days = ["saturday", "sunday"].map((weekday) => ({
+      dataset: { weekday }, attributes: {},
+      setAttribute(name, value) { this.attributes[name] = value; },
+    }));
     card.shadowRoot.querySelector = (selector) => selector === ".week-now-marker" ? marker : label;
+    card.shadowRoot.querySelectorAll = () => days;
     card._schedule = { monday: [{ from: "06:00:00", to: "07:00:00" }] };
     card._render = () => { throw new Error("Editing should not be rerendered"); };
     time = RealDate.parse("2026-01-04T00:00:00Z");
     card._updateScheduleNow();
     assert.equal(marker.style.left, "0%");
     assert.equal(label.textContent, "Now · Sun 00:00");
+    assert.equal(days[0].attributes["aria-current"], "false");
+    assert.equal(days[1].attributes["aria-current"], "date");
     assert.equal(card._schedule.monday[0].from, "06:00:00");
     card._hass.config.time_zone = "America/New_York";
     card._updateScheduleNow();
     assert.equal(marker.style.left, `${19 / 24 * 100}%`);
     assert.equal(label.textContent, "Now · Sat 19:00");
+    assert.equal(days[0].attributes["aria-current"], "date");
+    assert.equal(days[1].attributes["aria-current"], "false");
   } finally {
     delete context.Date;
   }
@@ -945,6 +1447,166 @@ test("recent comfort shades observed area extremes and shows current target guid
   assert.match(card._chart(room, { comfort: true }), /Heat now 24\.0°/);
 });
 
+test("home and areas tiles show the same equipment icons, names and temperatures", async () => {
+  const card = makeCard();
+  card._config.rooms = [
+    { name: "Bedroom <1>", radiator: "climate.radiator", running: "sensor.running", ac: "climate.ac", sensor: "sensor.room", heat_boost: "timer.heat" },
+    { name: "Radiator only", radiator: "climate.off" },
+    { name: "AC only", ac: "climate.unavailable" },
+    { name: "Missing running state", radiator: "climate.radiator", running: "sensor.missing" },
+    { name: "Heating", radiator: "climate.heating" },
+  ];
+  card._hass.states = {
+    "climate.radiator": { state: "heat", attributes: { hvac_action: "heating" } },
+    "sensor.running": { state: "idle", attributes: {} },
+    "climate.ac": { state: "cool", attributes: { hvac_action: "cooling" } },
+    "climate.off": { state: "off", attributes: { hvac_action: "heating" } },
+    "climate.unavailable": { state: "unavailable", attributes: { hvac_action: "cooling" } },
+    "climate.heating": { state: "heat", attributes: { hvac_action: "heating" } },
+    "sensor.room": { state: "21.1", attributes: {} },
+    "timer.heat": { state: "active", attributes: {} },
+  };
+  const tiles = [...card._homeView().matchAll(/<button class="home-area [\s\S]*?<\/button>/g)].map((match) => match[0]);
+  assert.equal(tiles.length, 5);
+  assert.match(tiles[0], /class="home-area-heading"><span class="home-area-name"><b>Bedroom &lt;1&gt;<\/b><small>Radiator · AC<\/small><\/span><strong>21\.1°<\/strong>/);
+  assert.match(tiles[0], /home-equipment--idle" role="img" aria-label="Radiator: Idle ·/);
+  assert.match(tiles[0], /home-equipment--cool" role="img" aria-label="Air conditioner: Cooling ·/);
+  assert.match(tiles[1], /home-equipment--off" role="img" aria-label="Radiator: Off ·/);
+  assert.doesNotMatch(tiles[1], /aria-label="Air conditioner:/);
+  assert.match(tiles[2], /home-equipment--unknown" role="img" aria-label="Air conditioner: Unknown ·/);
+  assert.doesNotMatch(tiles[2], /aria-label="Radiator:/);
+  assert.match(tiles[3], /home-equipment--unknown" role="img" aria-label="Radiator: Unknown ·/);
+  assert.match(tiles[4], /home-equipment--heat" role="img" aria-label="Radiator: Heating ·/);
+  for (const tile of tiles) {
+    assert.doesNotMatch(tile, /home-arrow|↗/);
+    assert.match(tile, /data-action="open-room"/);
+    assert.match(tile, /<svg [^>]*aria-hidden="true"/);
+  }
+  const rooms = [...card._roomsView().matchAll(/<button class="home-area room [\s\S]*?<\/button>/g)].map((match) => match[0]);
+  assert.equal(rooms.length, tiles.length);
+  for (let index = 0; index < rooms.length; index++) {
+    const shared = /<span class="home-area-heading">[\s\S]*?<\/strong><\/span>/;
+    assert.equal(rooms[index].match(shared)[0], tiles[index].match(shared)[0]);
+    assert.equal(rooms[index].match(/home-equipment--\w+/g)?.join(), tiles[index].match(/home-equipment--\w+/g)?.join());
+    assert.match(rooms[index], new RegExp(`data-action="room" data-index="${index}" aria-pressed="${index === 0}"`));
+  }
+  assert.match(rooms[0], /Boost/);
+  assert.match(rooms[0], /class="home-area room selected /);
+  await click(card, { action: "room", index: "2" });
+  assert.equal(card._room, 2);
+  assert.match(card._roomsView(), /data-action="room" data-index="2" aria-pressed="true"/);
+});
+
+test("home equipment LEDs distinguish scheduled control, overrides, boosts and live pauses per device", () => {
+  const card = makeCard();
+  const room = {
+    name: "Study", radiator: "climate.rad", ac: "climate.ac",
+    heat_boost: "timer.heat", ac_boost: "timer.ac", override: "input_boolean.override",
+  };
+  card._config.rooms = [room];
+  for (const [id, state] of [
+    ["climate.rad", "heat"], ["climate.ac", "heat"], ["timer.heat", "idle"],
+    ["timer.ac", "idle"], ["input_boolean.override", "off"],
+    [card._config.heating_schedule, "on"], [card._config.ac_schedule, "off"],
+  ]) card._hass.states[id] = { state, attributes: {} };
+  card._controlOverrides = {
+    "climate.rad": { manual: false, paused: false }, "climate.ac": { manual: false, paused: false },
+  };
+  for (const kind of ["radiator", "ac"]) {
+    assert.match(card._homeEquipment(room, kind, true), /home-control-led--scheduled/);
+    assert.match(card._homeEquipment(room, kind, true), /Scheduled control/);
+  }
+  card._hass.states["input_boolean.override"].state = "on";
+  assert.match(card._homeEquipment(room, "ac", true), /Manual override/);
+  assert.match(card._homeEquipment(room, "ac", true), /home-control-led--manual/);
+  assert.match(card._homeEquipment(room, "radiator", true), /home-control-led--scheduled/);
+  card._hass.states["input_boolean.override"].state = "off";
+  card._hass.states["timer.heat"].state = "active";
+  assert.match(card._homeEquipment(room, "radiator", true), /home-control-led--manual/);
+  assert.match(card._homeEquipment(room, "radiator", true), /Boost active/);
+  assert.match(card._homeEquipment(room, "ac", true), /home-control-led--scheduled/);
+  card._hass.states["timer.heat"].state = "idle";
+  card._controlOverrides["climate.rad"].paused = true;
+  assert.match(card._homeEquipment(room, "radiator", true), /Schedule paused/);
+  assert.match(card._homeEquipment(room, "radiator", true), /home-control-led--manual/);
+  card._controlOverrides["climate.ac"].manual = true;
+  assert.match(card._homeEquipment(room, "ac", true), /Manual mode/);
+  assert.match(card._homeEquipment(room, "ac", true), /home-control-led--manual/);
+  const homeIcons = card._areaTile(room, 0).match(/<span class="home-equipment [\s\S]*?<\/svg><\/span>/g);
+  const areaIcons = card._areaTile(room, 0, true).match(/<span class="home-equipment [\s\S]*?<\/svg><\/span>/g);
+  assert.deepEqual(areaIcons, homeIcons);
+  assert.match(card._roomsView(), /home-control-led--manual/);
+  card._controlOverrides["climate.rad"].paused = false;
+  card._controlOverrides["climate.ac"].manual = false;
+  delete card._controlOverrides["climate.ac"];
+  const area = card._roomsView();
+  assert.match(area, /Radiator: Heating · Scheduled control/);
+  assert.match(area, /home-control-led--scheduled/);
+  assert.match(area, /Air conditioner: Heating · Control status unavailable; check the companion integration/);
+  assert.match(area, /home-control-led--unknown/);
+});
+
+test("home control LEDs do not claim scheduled control when status or helpers are unavailable", () => {
+  const card = makeCard();
+  const room = { ac: "climate.ac", override: "input_boolean.override" };
+  card._hass.states["climate.ac"] = { state: "heat", attributes: {} };
+  card._hass.states["input_boolean.override"] = { state: "off", attributes: {} };
+  card._hass.states[card._config.ac_schedule] = { state: "on", attributes: {} };
+  assert.match(card._homeEquipment(room, "ac", true), /home-control-led--unknown/);
+  assert.match(card._homeEquipment(room, "ac", true), /check the companion integration/);
+  card._controlOverrides = { "climate.ac": { paused: false, manual: false } };
+  card._hass.states["input_boolean.override"].state = "unavailable";
+  assert.match(card._homeEquipment(room, "ac", true), /home-control-led--unknown/);
+  card._hass.states["input_boolean.override"].state = "off";
+  delete card._hass.states[card._config.ac_schedule];
+  assert.match(card._homeEquipment(room, "ac", true), /home-control-led--unknown/);
+});
+
+test("dashboard control flags refresh without resetting configuration and discard failures or stale flags", async () => {
+  const card = makeCard();
+  let result = {
+    configured: true, revision: 3,
+    configuration: { occupancy: "", heating_schedule: "", ac_schedule: "", boiler: "", outdoor: "", weather: "",
+      systems: [], rooms: [{ name: "Study", radiator: "climate.study" }] },
+    control_overrides: { "climate.study": { paused: false, manual: false } },
+  };
+  card._hass.callWS = async () => result;
+  await card._refreshSharedConfiguration();
+  const config = card._config;
+  result = { ...result, control_overrides: { "climate.study": { paused: true, manual: false } } };
+  await card._refreshSharedConfiguration();
+  assert.equal(card._config, config);
+  assert.equal(card._controlOverrides["climate.study"].paused, true);
+  result = { ...result, revision: 2, control_overrides: {} };
+  await card._refreshSharedConfiguration();
+  assert.equal(card._controlOverrides["climate.study"].paused, true);
+  card._hass.callWS = async () => { throw new Error("offline"); };
+  await card._refreshSharedConfiguration();
+  assert.equal(card._controlOverrides, null);
+  assert.match(card._error, /offline/);
+});
+
+test("the dashboard clock also refreshes live control indicators", () => {
+  const card = makeCard(), timers = [];
+  const originalInterval = context.setInterval;
+  let refreshes = 0;
+  context.setInterval = (callback, interval) => { timers.push({ callback, interval }); return timers.length; };
+  card.isConnected = true;
+  card._resolveAreaPictures = () => {};
+  card._refreshSchedules = () => {};
+  card._refreshHistory = () => {};
+  card._refreshSharedConfiguration = () => { refreshes++; };
+  try {
+    card._startData();
+    const before = refreshes;
+    timers.find((timer) => timer.interval === 30000).callback();
+    assert.equal(refreshes, before + 1);
+  } finally {
+    context.setInterval = originalInterval;
+    card.disconnectedCallback();
+  }
+});
+
 test("home area pictures match Home Assistant areas and refresh on registry changes", () => {
   const card = makeCard();
   card._config.rooms = [
@@ -961,6 +1623,7 @@ test("home area pictures match Home Assistant areas and refresh on registry chan
   assert.match(html, /src="https:\/\/ha\.example\/local\/study\.jpg"/);
   assert.match(html, /src="https:\/\/ha\.example\/local\/bedroom\.jpg"/);
   assert.equal((html.match(/class="area-picture"/g) || []).length, 2);
+  assert.equal((card._roomsView().match(/class="area-picture"/g) || []).length, 2);
 
   const renders = [];
   card._render = () => renders.push(true);
@@ -982,10 +1645,17 @@ test("media-source area pictures resolve once and show resolution failures", asy
   assert.equal(calls.length, 1);
   assert.equal(calls[0].type, "media_source/resolve_media");
   assert.equal(card._areaPicture(card._config.rooms[0]).url, "/api/image/serve/study");
+  let renders = 0;
+  card.isConnected = true;
+  card._tab = "rooms";
+  card._render = () => renders++;
+  await card._loadAreaPicture(picture);
+  assert.equal(renders, 1);
   card._hass.callWS = async () => { throw new Error("Permission denied"); };
   await card._loadAreaPicture(picture);
   assert.match(card._homeView(), /Image unavailable/);
   assert.match(card._homeView(), /Permission denied/);
+  assert.match(card._roomsView(), /Image unavailable/);
 });
 
 test("chart colour follows enabled devices and the highest enabled target over time", () => {

@@ -31,6 +31,21 @@ def event(entity_id, old, new, *, user_id=None):
 
 
 class TransitionTests(unittest.TestCase):
+    def test_ac_target_and_activity_updates_do_not_establish_manual_override(self):
+        for attributes in ({"temperature": 19.5}, {"temperature": 21, "hvac_action": "idle"}):
+            change = event("climate.ac", "heat", "heat", user_id="user")
+            change.data["old_state"] = State("climate.ac", "heat", {"temperature": 21})
+            change.data["new_state"] = State(
+                "climate.ac", "heat", attributes, context=change.context,
+            )
+            self.assertIsNone(manual_ac_change(CONFIG, change))
+        combined = event("climate.ac", "heat", "cool", user_id="user")
+        combined.data["old_state"] = State("climate.ac", "heat", {"temperature": 21})
+        combined.data["new_state"] = State(
+            "climate.ac", "cool", {"temperature": 19.5}, context=combined.context,
+        )
+        self.assertEqual(manual_ac_change(CONFIG, combined), "climate.ac")
+
     def test_manual_ac_change_requires_configured_unit_and_user_context(self):
         self.assertEqual(
             manual_ac_change(CONFIG, event("climate.ac", "off", "heat", user_id="user")),

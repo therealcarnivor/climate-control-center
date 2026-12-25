@@ -6,6 +6,24 @@ from custom_components.climate_control_center.configuration import validate_conf
 
 
 class ConfigurationTests(unittest.TestCase):
+    def test_ac_start_settings_are_optional_strings_and_require_ac(self):
+        config = {
+            "occupancy": "input_boolean.occupied", "ac_schedule": "schedule.ac",
+            "rooms": [{"name": "Room", "ac": "climate.ac", "ac_target": "input_number.ac",
+                       "sensor": "sensor.room", "fan_mode": "auto",
+                       "swing_mode": "vertical", "swing_horizontal_mode": "left"}],
+        }
+        self.assertEqual(validate_configuration(config)["rooms"][0], config["rooms"][0])
+        for value in (True, [], 2, "   "):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "fan_mode"):
+                validate_configuration({**config, "rooms": [{**config["rooms"][0], "fan_mode": value}]})
+        with self.assertRaisesRegex(ValueError, "fan_mode requires AC"):
+            validate_configuration({
+                "occupancy": "input_boolean.occupied", "heating_schedule": "schedule.heat",
+                "rooms": [{"name": "Room", "radiator": "climate.room",
+                           "heat_target": "input_number.heat", "fan_mode": "auto"}],
+            })
+
     def test_valid_configuration_retains_explicit_entities_and_grouping(self):
         config = validate_configuration({
             "occupancy": "input_boolean.occupied",

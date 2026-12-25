@@ -12,7 +12,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, Unauthorized
 from homeassistant.util import dt as dt_util
 
-from .configuration import configured_entities
+from .configuration import AC_START_SETTINGS, configured_entities
 from .const import DOMAIN
 from .planner import Action, build_plan, observed_boost_ends, observed_windows
 from .runtime import RuntimeData
@@ -31,11 +31,13 @@ def register_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, set_exclusion)
     websocket_api.async_register_command(hass, clear_exclusions)
     websocket_api.async_register_command(hass, manual_action)
+    websocket_api.async_register_command(hass, set_manual_override_end)
     websocket_api.async_register_command(hass, set_live_pause)
     websocket_api.async_register_command(hass, take_control)
     websocket_api.async_register_command(hass, stop_control)
     websocket_api.async_register_command(hass, resume_control)
     websocket_api.async_register_command(hass, review_command)
+    websocket_api.async_register_command(hass, resolve_target)
 
 
 def _runtime(hass: HomeAssistant) -> RuntimeData:
@@ -127,6 +129,39 @@ async def manual_action(
     connection.send_result(msg["id"], {"completed": True})
 
 
+@websocket_api.websocket_command({
+    "type": "climate_control_center/manual_override_end",
+    "entity_id": str,
+    "time": vol.Any(str, None),
+})
+@websocket_api.async_response
+async def set_manual_override_end(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """Set a one-off end time for an authorized AC override."""
+    runtime = _runtime(hass)
+    context = connection.context(msg)
+    entity_id = msg["entity_id"]
+    if not connection.user.permissions.check_entity(entity_id, POLICY_CONTROL):
+        raise Unauthorized(context=context)
+    async with runtime.lock:
+        configuration = (await runtime.configuration.async_load())["configuration"]
+        room = next((item for item in configuration["rooms"] if item.get("ac") == entity_id), None)
+        helper = room.get("override") if room else None
+    if helper and not connection.user.permissions.check_entity(helper, POLICY_CONTROL):
+        raise Unauthorized(context=context)
+    if runtime.controller is None:
+        raise RuntimeError("Climate controller is not initialized")
+    try:
+        until = await runtime.controller.async_set_manual_override_end(
+            entity_id, msg["time"], expected_helper=helper,
+        )
+    except ValueError as err:
+        connection.send_error(msg["id"], "invalid_override", str(err))
+        return
+    connection.send_result(msg["id"], {"until": until})
+
+
 def _device_schedules(configuration: dict[str, Any]) -> dict[str, str]:
     devices = {}
     for room in configuration["rooms"]:
@@ -179,6 +214,10 @@ async def get_dashboard_configuration(
     runtime = _runtime(hass)
     async with runtime.lock:
         snapshot = await runtime.configuration.async_load()
+        exclusions = await runtime.exclusions.async_load() if _control_enabled(runtime) else {}
+        manual_modes = runtime.controller.manual_modes if _control_enabled(runtime) and runtime.controller else {}
+        if not _control_enabled(runtime):
+            exclusions = {}
     configuration = snapshot["configuration"]
 
     def readable(entity_id: str | None) -> bool:
@@ -195,6 +234,7 @@ async def get_dashboard_configuration(
         if readable(system.get("mode_helper"))
     ]
     rooms = []
+    control_overrides = {}
     for room in configuration["rooms"]:
         heat = readable(room.get("radiator"))
         ac = readable(room.get("ac"))
@@ -206,14 +246,28 @@ async def get_dashboard_configuration(
             fields += ["radiator", "heat_target", "heat_boost", "running"]
         if ac:
             fields += ["ac", "ac_target", "ac_boost", "override"]
+            visible.update({key: room[key] for key in AC_START_SETTINGS if key in room})
         if heat or ac:
             fields.append("window")
         visible.update({key: room[key] for key in fields if readable(room.get(key))})
         rooms.append(visible)
+        for field, can_read, inputs in (
+            ("radiator", heat, ("heat_boost",)),
+            ("ac", ac, ("ac_boost", "override")),
+        ):
+            if can_read and all(not room.get(key) or readable(room[key]) for key in inputs):
+                entity_id = room[field]
+                control_overrides[entity_id] = {
+                    "paused": entity_id in exclusions, "manual": entity_id in manual_modes,
+                }
+                if field == "ac":
+                    control_overrides[entity_id]["timed_available"] = _control_enabled(runtime)
+                    control_overrides[entity_id]["until"] = manual_modes.get(entity_id, {}).get("until")
     result["rooms"] = rooms
     connection.send_result(msg["id"], {
         "revision": snapshot["revision"], "configured": snapshot["revision"] > 0,
         "configuration": result,
+        "control_overrides": control_overrides,
     })
 
 
@@ -661,7 +715,11 @@ async def resume_control(
     connection.send_result(msg["id"], {"control_status": _control_status(runtime)})
 
 
-@websocket_api.websocket_command({"type": "climate_control_center/control/review_command", "confirmed": bool})
+@websocket_api.websocket_command({
+    "type": "climate_control_center/control/review_command", "confirmed": bool,
+    vol.Optional("review_kind"): vol.In(("external", "modes")),
+    vol.Optional("expected_commands"): [dict], vol.Optional("expected_modes"): dict,
+})
 @websocket_api.require_admin
 @websocket_api.async_response
 async def review_command(
@@ -676,7 +734,18 @@ async def review_command(
         connection.send_error(msg["id"], "confirmation_required", "Confirm the command review first")
         return
     try:
-        if controller.enabled:
+        if msg.get("review_kind") == "external":
+            if "expected_commands" not in msg:
+                raise ValueError("Refresh the outside command review first")
+            if controller.enabled:
+                await controller.async_resume_after_external_review(expected_commands=msg["expected_commands"])
+            else:
+                await controller.async_review_before_activation(expected_commands=msg["expected_commands"])
+        elif msg.get("review_kind") == "modes":
+            if not msg.get("expected_modes"):
+                raise ValueError("Refresh the outside mode review first")
+            await controller.async_resume_after_mode_review(expected=msg["expected_modes"])
+        elif controller.enabled:
             if controller.external_review_required:
                 await controller.async_resume_after_external_review()
             elif controller.pending_modes:
@@ -685,6 +754,38 @@ async def review_command(
                 await controller.async_resume_after_target_review()
         else:
             await controller.async_review_before_activation()
+    except ValueError as err:
+        connection.send_error(msg["id"], "handover_rejected", str(err))
+        return
+    connection.send_result(msg["id"], {"control_status": _control_status(runtime)})
+
+
+@websocket_api.websocket_command({
+    "type": "climate_control_center/control/resolve_target",
+    "confirmed": bool,
+    "entity_id": str,
+    "expected": {"value": vol.Any(int, float), "at": str, vol.Optional("source"): str},
+    "reported": vol.Any(int, float),
+    "resolution": vol.In(("retry", "reported")),
+})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def resolve_target(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """Resolve one target hold after an administrator chooses an action."""
+    runtime = _runtime(hass)
+    if not msg["confirmed"]:
+        connection.send_error(msg["id"], "confirmation_required", "Confirm the target choice first")
+        return
+    controller = runtime.controller
+    if controller is None:
+        raise RuntimeError("Climate controller is not initialized")
+    try:
+        await controller.async_resume_after_target_review(
+            expected={msg["entity_id"]: msg["expected"]},
+            resolution=msg["resolution"], reported=msg["reported"],
+        )
     except ValueError as err:
         connection.send_error(msg["id"], "handover_rejected", str(err))
         return

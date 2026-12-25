@@ -18,6 +18,7 @@ from homeassistant.helpers.event import (
     async_track_state_report_event,
 )
 
+from .configuration import AC_START_SETTINGS
 from .planner import Action
 
 
@@ -55,6 +56,12 @@ def service_for_action(action: Action) -> tuple[str, str, dict[str, Any]]:
         ):
             raise ValueError("Invalid temperature")
         data["temperature"] = action.value
+    elif domain == "climate" and action.operation in {
+        f"set_{setting}" for setting in AC_START_SETTINGS
+    }:
+        if not isinstance(action.value, str) or not action.value.strip():
+            raise ValueError("Invalid AC setting")
+        data[action.operation.removeprefix("set_")] = action.value
     elif action.operation == "select_option" and domain == "input_select":
         if action.value not in ("heat", "cool", "idle"):
             raise ValueError("Invalid multisplit mode")
@@ -86,7 +93,7 @@ async def _recovery_delay() -> None:
 
 
 class ActionExecutor:
-    """Serialize actions behind an initially disabled interlock.
+    """Guard actions and serialize each AC unit behind a disabled interlock.
 
     The caller must re-evaluate the current configuration, exclusions, manual
     activity and equipment state in ``authorized`` for every proposed action.
@@ -101,6 +108,25 @@ class ActionExecutor:
         self._generation = 0
         self._lock = asyncio.Lock()
         self._contexts: deque[str] = deque(maxlen=256)
+        self._ac_entities: frozenset[str] = frozenset()
+        self._last_ac_call: dict[str, float] = {}
+        self._ac_locks: dict[str, asyncio.Lock] = {}
+        self._ac_inflight = 0
+        self._ac_idle = asyncio.Event()
+        self._ac_idle.set()
+
+    @callback
+    def set_ac_entities(self, entities: frozenset[str]) -> None:
+        """Identify AC devices needing a per-unit command interval."""
+        self._ac_entities = entities
+
+    async def _wait_for_ac(self, action: Action) -> None:
+        last = self._last_ac_call.get(action.entity_id)
+        if action.entity_id not in self._ac_entities or last is None:
+            return
+        loop = asyncio.get_running_loop()
+        while (remaining := last + 1.0 - loop.time()) > 0:
+            await asyncio.sleep(remaining)
 
     @callback
     def owns_context(self, context: Context) -> bool:
@@ -131,13 +157,22 @@ class ActionExecutor:
     async def async_exclusive(self) -> AsyncIterator[None]:
         """Wait for an in-flight action and prevent new actions during an update."""
         async with self._lock:
+            await self._ac_idle.wait()
             yield
 
-    async def async_call_exclusive(self, action: Action) -> None:
+    async def async_call_exclusive(
+        self, action: Action, *, authorized: Callable[[], bool] | None = None,
+    ) -> None:
         """Call an action while the caller holds the exclusive update lock."""
         if not self._lock.locked() or not self._enabled:
             raise RuntimeError("An enabled exclusive executor is required")
         service_for_action(action)
+        generation = self._generation
+        await self._wait_for_ac(action)
+        if not self._enabled or generation != self._generation:
+            raise RuntimeError("Executor changed while waiting for an AC command")
+        if authorized is not None and not authorized():
+            raise ValueError("Control changed before the reviewed action; check equipment again")
         await self._call(action, self._context())
 
     async def async_execute(
@@ -153,6 +188,10 @@ class ActionExecutor:
         else:
             service_for_action(action)
         generation = self._generation
+        if action.entity_id in self._ac_entities:
+            if action.operation == "recover_radiator":
+                raise ValueError("AC units cannot use radiator recovery")
+            return await self._execute_ac(action, authorized, generation, context)
         async with self._lock:
             if not self._enabled or generation != self._generation:
                 return ExecutionResult.DISABLED
@@ -168,6 +207,37 @@ class ActionExecutor:
             await self._call(action, self._context(context))
             return ExecutionResult.COMPLETED
 
+    async def _execute_ac(
+        self, action: Action, authorized: Callable[[Action], bool],
+        generation: int, context: Context | None,
+    ) -> ExecutionResult:
+        lock = self._ac_locks.setdefault(action.entity_id, asyncio.Lock())
+        async with lock:
+            if not self._enabled or generation != self._generation:
+                return ExecutionResult.DISABLED
+            while True:
+                await self._wait_for_ac(action)
+                async with self._lock:
+                    if not self._enabled or generation != self._generation:
+                        return ExecutionResult.DISABLED
+                    # An exclusive call may have used this unit during the wait.
+                    if self._last_ac_call.get(action.entity_id, float("-inf")) + 1.0 > self._hass.loop.time():
+                        continue
+                    if not authorized(action):
+                        return ExecutionResult.STALE
+                    if not self._enabled or generation != self._generation:
+                        return ExecutionResult.DISABLED
+                    self._ac_inflight += 1
+                    self._ac_idle.clear()
+                    break
+            try:
+                await self._call(action, self._context(context))
+                return ExecutionResult.COMPLETED
+            finally:
+                self._ac_inflight -= 1
+                if not self._ac_inflight:
+                    self._ac_idle.set()
+
     async def _call(self, action: Action, context: Context) -> None:
         domain, service, data = service_for_action(action)
         if self._record_action:
@@ -180,6 +250,9 @@ class ActionExecutor:
             if self._record_action:
                 self._record_action(action, "failed")
             raise
+        finally:
+            if action.entity_id in self._ac_entities:
+                self._last_ac_call[action.entity_id] = asyncio.get_running_loop().time()
 
     async def _recover(
         self, action: Action, authorized: Callable[[Action], bool], generation: int

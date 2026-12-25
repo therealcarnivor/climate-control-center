@@ -311,6 +311,28 @@ class ConfigurationApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(self.connection.async_handle_exception.call_args.args[1], Unauthorized)
         self.assertEqual(len(calls), 2)
 
+    async def test_timed_override_requires_control_of_ac_and_override_helper(self):
+        runtime = self.hass.data["climate_control_center"]
+        async with runtime.lock:
+            await runtime.configuration.async_save({
+                "occupancy": "input_boolean.occupied", "ac_schedule": "schedule.ac",
+                "rooms": [{"name": "Room", "ac": "climate.ac", "ac_target": "input_number.target",
+                           "sensor": "sensor.room", "override": "input_boolean.override"}],
+            }, 0)
+        permission = Mock(side_effect=lambda entity, _policy: entity != "input_boolean.override")
+        self.connection.user = SimpleNamespace(is_admin=False, permissions=SimpleNamespace(check_entity=permission))
+        self.connection.context.return_value = Context(user_id="user")
+        self.connection.async_handle_exception.side_effect = lambda *args: self.response.set()
+        with patch.object(runtime.controller, "async_set_manual_override_end", new=AsyncMock(return_value="2026-12-25T06:00:00+00:00")) as set_end:
+            await self.command("climate_control_center/manual_override_end", entity_id="climate.ac", time="06:00")
+            self.assertIsInstance(self.connection.async_handle_exception.call_args.args[1], Unauthorized)
+            set_end.assert_not_awaited()
+            permission.side_effect = None
+            permission.return_value = True
+            await self.command("climate_control_center/manual_override_end", entity_id="climate.ac", time="06:00")
+            set_end.assert_awaited_once_with("climate.ac", "06:00", expected_helper="input_boolean.override")
+            self.assertEqual(self.connection.send_result.call_args.args[1]["until"], "2026-12-25T06:00:00+00:00")
+
     async def test_manual_action_rejects_unsupported_and_invalid_requests(self):
         self.connection.user = SimpleNamespace(
             is_admin=False, permissions=SimpleNamespace(check_entity=Mock(return_value=True))
@@ -415,10 +437,28 @@ class ConfigurationApiTests(unittest.IsolatedAsyncioTestCase):
             "climate_control_center/control/stop",
             "climate_control_center/control/resume",
             "climate_control_center/control/review_command",
+            "climate_control_center/control/resolve_target",
         ):
             handler, _ = self.hass.data["websocket_api"][name]
             with self.subTest(name=name), self.assertRaises(Unauthorized):
                 handler(self.hass, self.connection, {"id": 1, "type": name})
+
+    async def test_target_resolution_requires_confirmation_and_preserves_review_snapshot(self):
+        controller = self.hass.data["climate_control_center"].controller
+        pending = {"value": 17, "at": "2026-12-22T19:00:00+00:00", "source": "climate.room"}
+        args = {
+            "entity_id": "input_number.target", "expected": pending,
+            "reported": 21, "resolution": "retry",
+        }
+        with patch.object(controller, "async_resume_after_target_review", new=AsyncMock()) as review:
+            await self.command("climate_control_center/control/resolve_target", confirmed=False, **args)
+            self.assertEqual(self.connection.send_error.call_args.args[1], "confirmation_required")
+            review.assert_not_awaited()
+            await self.command("climate_control_center/control/resolve_target", confirmed=True, **args)
+            review.assert_awaited_once_with(
+                expected={"input_number.target": pending}, resolution="retry", reported=21,
+            )
+            self.assertIn("control_status", self.connection.send_result.call_args.args[1])
 
     async def test_automation_selection_is_saved_without_operating_devices(self):
         self.hass.states.async_set("automation.heat", "on")
@@ -465,6 +505,68 @@ class ConfigurationApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["configuration"]["boiler"], "")
         self.assertEqual(result["configuration"]["occupancy"], "")
         self.assertEqual(result["configuration"]["heating_schedule"], "schedule.heat")
+
+    async def test_dashboard_returns_start_settings_only_for_readable_ac(self):
+        config = {
+            "occupancy": "input_boolean.occupied", "ac_schedule": "schedule.ac",
+            "rooms": [{
+                "name": name, "ac": f"climate.{name}", "ac_target": f"input_number.{name}",
+                "sensor": "sensor.room", "fan_mode": "auto",
+                "swing_mode": "vertical", "swing_horizontal_mode": "left",
+            } for name in ("visible", "hidden")],
+        }
+        await self.command("climate_control_center/configuration/save", revision=0, configuration=config)
+        allowed = {"climate.visible", "input_number.visible", "sensor.room"}
+        permission = Mock(side_effect=lambda entity, policy: entity in allowed and policy == "read")
+        self.connection.user = SimpleNamespace(is_admin=False, permissions=SimpleNamespace(check_entity=permission))
+        await self.command("climate_control_center/dashboard_configuration")
+        rooms = self.connection.send_result.call_args.args[1]["configuration"]["rooms"]
+        self.assertEqual(rooms, [config["rooms"][0]])
+        self.assertFalse(any(call.args[0] in ("auto", "vertical", "left") for call in permission.call_args_list))
+
+    async def test_dashboard_control_flags_are_live_and_permission_filtered(self):
+        config = {
+            "occupancy": "input_boolean.occupied", "heating_schedule": "schedule.heat",
+            "rooms": [
+                {"name": name, "radiator": f"climate.{name}", "heat_target": f"input_number.{name}"}
+                for name in ("visible", "hidden")
+            ],
+        }
+        await self.command("climate_control_center/configuration/save", revision=0, configuration=config)
+        permission = Mock(side_effect=lambda entity, policy: entity == "climate.visible" and policy == "read")
+        self.connection.user = SimpleNamespace(is_admin=False, permissions=SimpleNamespace(check_entity=permission))
+        runtime = self.hass.data["climate_control_center"]
+        controller = SimpleNamespace(enabled=True, manual_modes={"climate.visible": {}, "climate.hidden": {}})
+        exclusions = {"climate.visible": {"resume_at": None}, "climate.hidden": {"resume_at": None}}
+        with (
+            patch.object(runtime, "controller", controller),
+            patch.object(runtime.exclusions, "async_load", new=AsyncMock(return_value=exclusions)),
+        ):
+            await self.command("climate_control_center/dashboard_configuration")
+            self.assertEqual(self.connection.send_result.call_args.args[1]["control_overrides"], {
+                "climate.visible": {"paused": True, "manual": True},
+            })
+            controller.enabled = False
+            await self.command("climate_control_center/dashboard_configuration")
+            self.assertEqual(self.connection.send_result.call_args.args[1]["control_overrides"], {
+                "climate.visible": {"paused": False, "manual": False},
+            })
+
+    async def test_dashboard_does_not_claim_known_control_when_a_control_helper_is_unreadable(self):
+        config = {
+            "occupancy": "input_boolean.occupied", "ac_schedule": "schedule.ac",
+            "rooms": [{
+                "name": "Room", "ac": "climate.ac", "ac_target": "input_number.ac",
+                "sensor": "sensor.room", "override": "input_boolean.override",
+            }],
+        }
+        await self.command("climate_control_center/configuration/save", revision=0, configuration=config)
+        permission = Mock(side_effect=lambda entity, policy: entity != "input_boolean.override" and policy == "read")
+        self.connection.user = SimpleNamespace(is_admin=False, permissions=SimpleNamespace(check_entity=permission))
+        await self.command("climate_control_center/dashboard_configuration")
+        result = self.connection.send_result.call_args.args[1]
+        self.assertEqual(result["configuration"]["rooms"][0]["ac"], "climate.ac")
+        self.assertEqual(result["control_overrides"], {})
 
     async def test_active_configuration_save_updates_dashboard_and_handover_revision(self):
         config = {

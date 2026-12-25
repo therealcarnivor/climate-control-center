@@ -29,6 +29,11 @@
     for (const room of card._config.rooms) {
       if (room.sensor) states[room.sensor] = { state: "20.4", attributes: {} };
       for (const id of [room.radiator, room.ac].filter(Boolean)) states[id] = { state: "heat", attributes: { hvac_action: "heating", current_temperature: 20.4 } };
+      if (room.ac) Object.assign(states[room.ac].attributes, {
+        fan_mode: "auto", fan_modes: ["auto", "low", "medium", "high"],
+        swing_mode: "off", swing_modes: ["off", "vertical"],
+        swing_horizontal_mode: "off", swing_horizontal_modes: ["off", "left", "center", "right"],
+      });
       for (const id of [room.heat_target, room.ac_target].filter(Boolean)) states[id] = { state: "21", attributes: { min: 7, max: 30, step: 0.5 } };
       for (const id of [room.heat_boost, room.ac_boost].filter(Boolean)) states[id] = { state: "idle", attributes: {} };
       if (room.override) states[room.override] = { state: "off", attributes: {} };
@@ -88,7 +93,12 @@
           card.hass = { ...card._hass, states: { ...states } };
           return { completed: true };
         }
-        if (message.type === "climate_control_center/dashboard_configuration") return { configured: setupRevision > 0, revision: setupRevision, configuration: structuredClone(setup) };
+        if (message.type === "climate_control_center/dashboard_configuration") return {
+          configured: setupRevision > 0, revision: setupRevision, configuration: structuredClone(setup),
+          control_overrides: Object.fromEntries((setupRevision ? setup.rooms : card._config.rooms)
+            .flatMap(room => [room.radiator, room.ac].filter(Boolean))
+            .map(id => [id, { paused: previewHandover.active && !!setupExclusions[id], manual: false }])),
+        };
         if (message.type === "climate_control_center/configuration") return { configuration: structuredClone(setup), revision: setupRevision, exclusions: structuredClone(setupExclusions), handover: structuredClone(previewHandover), control_enabled: previewHandover.active, control_status: previewStatus(), automations: previewAutomations(), automation_selection: structuredClone(automationSelection) };
         if (message.type === "climate_control_center/automation_selection/save") {
           if (message.revision !== automationSelection.revision) throw new Error("Automation choices changed elsewhere.");

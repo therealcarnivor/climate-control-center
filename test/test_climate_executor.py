@@ -61,9 +61,117 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
             Action("climate.room", "set_temperature", True),
             Action("input_boolean.override", "turn_off", "off"),
             Action("climate.room", "delete"),
+            Action("climate.room", "set_fan_mode", True),
+            Action("climate.room", "set_swing_mode", ""),
+            Action("switch.room", "set_swing_horizontal_mode", "left"),
         ):
             with self.subTest(action=action), self.assertRaises(ValueError):
                 await self.executor.async_execute(action, lambda _: True)
+        self.assertEqual(self.calls, [])
+
+    async def test_ac_commands_are_paced_per_unit_and_different_units_run_in_parallel(self):
+        self.executor.set_ac_entities(frozenset({"climate.first", "climate.second"}))
+        self.executor.enable()
+        calls = []
+        both_started = asyncio.Event()
+        started = set()
+
+        async def service(call):
+            entity_id = call.data["entity_id"]
+            calls.append((entity_id, call.service, dict(call.data), self.hass.loop.time()))
+            started.add(entity_id)
+            if len(started) == 2:
+                both_started.set()
+            await asyncio.wait_for(both_started.wait(), 2)
+
+        for operation in ("set_fan_mode", "set_swing_mode", "set_swing_horizontal_mode"):
+            self.hass.services.async_register("climate", operation, service)
+
+        async def sequence(entity_id):
+            for operation, value in (("set_fan_mode", "auto"), ("set_swing_mode", "vertical"),
+                                     ("set_swing_horizontal_mode", "left")):
+                self.assertEqual(
+                    await self.executor.async_execute(Action(entity_id, operation, value), lambda _: True),
+                    ExecutionResult.COMPLETED,
+                )
+
+        await asyncio.gather(sequence("climate.first"), sequence("climate.second"))
+        for entity_id in started:
+            unit_calls = [call for call in calls if call[0] == entity_id]
+            self.assertEqual([call[1] for call in unit_calls],
+                             ["set_fan_mode", "set_swing_mode", "set_swing_horizontal_mode"])
+            for previous, current in zip(unit_calls, unit_calls[1:]):
+                self.assertGreaterEqual(current[3] - previous[3], 1)
+            self.assertEqual(unit_calls[0][2], {"entity_id": entity_id, "fan_mode": "auto"})
+            self.assertEqual(unit_calls[1][2], {"entity_id": entity_id, "swing_mode": "vertical"})
+            self.assertEqual(unit_calls[2][2], {"entity_id": entity_id, "swing_horizontal_mode": "left"})
+
+    async def test_ac_wait_rechecks_authorization_and_disable(self):
+        self.executor.set_ac_entities(frozenset({"climate.room"}))
+        self.executor.enable()
+        action = Action("climate.room", "set_hvac_mode", "off")
+        await self.executor.async_execute(action, lambda _: True)
+        allowed = True
+        pending = asyncio.create_task(self.executor.async_execute(action, lambda _: allowed))
+        await asyncio.sleep(0)
+        allowed = False
+        self.assertEqual(await pending, ExecutionResult.STALE)
+        await self.executor.async_execute(action, lambda _: True)
+        pending = asyncio.create_task(self.executor.async_execute(action, lambda _: True))
+        await asyncio.sleep(0)
+        self.executor.disable()
+        self.assertEqual(await pending, ExecutionResult.DISABLED)
+        self.assertEqual(len(self.calls), 2)
+
+    async def test_exclusive_update_waits_for_parallel_ac_calls(self):
+        self.executor.set_ac_entities(frozenset({"climate.room"}))
+        self.executor.enable()
+        started, finish = asyncio.Event(), asyncio.Event()
+
+        async def service(_call):
+            started.set()
+            await finish.wait()
+
+        self.hass.services.async_register("climate", "set_hvac_mode", service)
+        pending = asyncio.create_task(self.executor.async_execute(
+            Action("climate.room", "set_hvac_mode", "heat"), lambda _: True,
+        ))
+        await started.wait()
+        entered = asyncio.Event()
+
+        async def exclusive():
+            async with self.executor.async_exclusive():
+                entered.set()
+
+        update = asyncio.create_task(exclusive())
+        await asyncio.sleep(0)
+        self.assertFalse(entered.is_set())
+        finish.set()
+        await asyncio.gather(pending, update)
+        self.assertTrue(entered.is_set())
+
+    async def test_exclusive_review_rechecks_authorization_after_ac_wait(self):
+        self.executor.enable()
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def wait(_action):
+            entered.set()
+            await release.wait()
+
+        allowed = True
+        async def review():
+            async with self.executor.async_exclusive():
+                await self.executor.async_call_exclusive(
+                    Action("climate.room", "set_hvac_mode", "off"), authorized=lambda: allowed,
+                )
+
+        with patch.object(self.executor, "_wait_for_ac", side_effect=wait):
+            pending = asyncio.create_task(review())
+            await entered.wait()
+            allowed = False
+            release.set()
+            with self.assertRaisesRegex(ValueError, "Control changed"):
+                await pending
         self.assertEqual(self.calls, [])
 
     async def test_history_records_only_attempted_service_calls_and_failures(self):

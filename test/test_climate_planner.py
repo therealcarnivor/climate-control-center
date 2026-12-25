@@ -58,6 +58,41 @@ class PlannerTests(unittest.TestCase):
     def plan(self, **kwargs):
         return build_plan(self.configuration, self.states, now=NOW, **kwargs)
 
+    def test_ac_settings_apply_before_start_and_not_during_running_or_mode_changes(self):
+        self.configuration["rooms"][0].update({
+            "fan_mode": "auto", "swing_mode": "vertical", "swing_horizontal_mode": "left",
+        })
+        attributes = {
+            "temperature": 22, "fan_mode": "low", "fan_modes": ["low", "auto"],
+            "swing_mode": "off", "swing_modes": ["off", "vertical"],
+            "swing_horizontal_mode": "off", "swing_horizontal_modes": ["off", "left"],
+        }
+        expected = [
+            Action("climate.ac", "set_fan_mode", "auto"),
+            Action("climate.ac", "set_swing_mode", "vertical"),
+            Action("climate.ac", "set_swing_horizontal_mode", "left"),
+        ]
+        self.put("climate.ac", "off", attributes)
+        actions = [action for action in self.plan().actions if action.entity_id == "climate.ac"]
+        self.assertEqual(actions[:3], expected)
+        self.assertEqual(actions[3], Action("climate.ac", "set_hvac_mode", "heat"))
+        for mode in ("heat", "cool"):
+            self.put("climate.ac", mode, attributes)
+            self.assertFalse(any(action in self.plan().actions for action in expected))
+        self.put("climate.ac", "off", {**attributes, "fan_mode": "auto"})
+        self.assertNotIn(expected[0], self.plan().actions)
+        self.assertIn(expected[1], self.plan().actions)
+        self.assertFalse(any(action in self.plan(excluded=frozenset({"climate.ac"})).actions for action in expected))
+
+    def test_unsupported_ac_setting_blocks_start_but_not_safety_shutdown(self):
+        self.configuration["rooms"][0]["fan_mode"] = "missing"
+        plan = self.plan()
+        self.assertTrue(any("fan_mode" in issue and "not supported" in issue for issue in plan.issues))
+        self.assertNotIn(Action("climate.ac", "set_hvac_mode", "heat"), plan.actions)
+        self.put("climate.ac", "heat", {"temperature": 22})
+        self.put("binary_sensor.window", "on", age=360)
+        self.assertIn(Action("climate.ac", "set_hvac_mode", "off"), self.plan().actions)
+
     def test_away_shutdown_waits_five_minutes_then_overrides_manual_boost_and_pauses(self):
         self.put("schedule.heat", "on", age=600)
         self.put("schedule.ac", "on", age=600)

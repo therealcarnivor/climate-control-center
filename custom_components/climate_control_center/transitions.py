@@ -8,10 +8,14 @@ from homeassistant.core import Event, EventStateChangedData
 def manual_ac_change(
     configuration: Mapping[str, Any], event: Event[EventStateChangedData]
 ) -> str | None:
-    """Identify a user-initiated AC change, matching the original automation."""
+    """Identify a user-initiated AC mode change, not an attribute-only update."""
     state = event.data["new_state"]
+    previous = event.data["old_state"]
     entity_id = event.data["entity_id"]
-    if state is None or state.context.user_id is None:
+    if (
+        state is None or state.context.user_id is None
+        or previous is not None and previous.state == state.state
+    ):
         return None
     if any(room.get("ac") == entity_id for room in configuration["rooms"]):
         return entity_id

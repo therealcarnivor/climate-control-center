@@ -6,11 +6,13 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 from unittest.mock import AsyncMock, Mock, patch
+from zoneinfo import ZoneInfo
 
-from homeassistant.core import Context, HomeAssistant, SupportsResponse, callback
+from homeassistant.core import Context, Event, HomeAssistant, SupportsResponse, callback, is_callback
 
 from custom_components.climate_control_center import async_setup, async_setup_entry, async_unload_entry
 from custom_components.climate_control_center.planner import Action
+from custom_components.climate_control_center.controller import _next_override_end
 
 
 LEGACY = ("automation.radiators", "automation.ac", "automation.boiler")
@@ -23,6 +25,22 @@ def without_state_reports(test):
         with patch("custom_components.climate_control_center.controller.Controller._observe_outside_state"):
             await test(self)
     return run
+
+
+class TimedOverrideTimeTests(unittest.TestCase):
+    def test_next_day_and_clock_change_validation(self):
+        zone = ZoneInfo("Europe/London")
+        self.assertEqual(
+            _next_override_end("06:00", datetime(2026, 12, 24, 21, tzinfo=timezone.utc), zone),
+            datetime(2026, 12, 25, 6, tzinfo=timezone.utc),
+        )
+        for selected, now in (
+            ("06:03", datetime(2026, 12, 24, tzinfo=timezone.utc)),
+            ("01:30", datetime(2026, 3, 29, tzinfo=timezone.utc)),
+            ("01:30", datetime(2026, 10, 25, tzinfo=timezone.utc)),
+        ):
+            with self.subTest(selected=selected, now=now), self.assertRaises(ValueError):
+                _next_override_end(selected, now, zone)
 
 
 class ControllerTests(unittest.IsolatedAsyncioTestCase):
@@ -86,6 +104,366 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         await self.hass.async_block_till_done()
         self.assertFalse(self.controller.enabled)
         self.assertEqual(self.calls, [])
+
+    async def test_radiator_helper_steps_are_ingested_and_retained_at_schedule_boundaries(self):
+        self.hass.states.async_set("input_number.target", "21", {"min": 16, "max": 21, "step": 0.5})
+
+        @callback
+        def step_value(call):
+            state = self.hass.states.get(call.data["entity_id"])
+            value = float(state.state) + (0.5 if call.service == "increment" else -0.5)
+            self.hass.states.async_set(
+                state.entity_id, str(min(21, max(16, value))), dict(state.attributes), context=call.context,
+            )
+
+        for operation in ("increment", "decrement"):
+            self.hass.services.async_register("input_number", operation, step_value)
+        await self.controller.async_activate(LEGACY)
+        await self.hass.async_block_till_done()
+        for schedule in ("off", "on"):
+            self.hass.states.async_set("schedule.heat", schedule)
+            await self.hass.async_block_till_done()
+            for operation, expected in (("increment", 21), ("decrement", 20.5), ("increment", 21)):
+                await self.hass.services.async_call(
+                    "input_number", operation, {"entity_id": "input_number.target"}, blocking=True,
+                )
+                await self.hass.async_block_till_done()
+                self.assertFalse(self.controller.external_review_required)
+                self.assertFalse(self.controller.pending_targets)
+                self.assertEqual(float(self.hass.states.get("input_number.target").state), expected)
+                if schedule == "on":
+                    self.assertEqual(self.hass.states.get("climate.room").attributes["temperature"], expected)
+
+    async def test_ac_helper_steps_are_ingested_without_review(self):
+        config = {
+            "occupancy": "input_boolean.occupied", "ac_schedule": "schedule.ac",
+            "outdoor": "sensor.outside",
+            "systems": [{"id": "split", "name": "Split", "mode_helper": "input_select.ac_mode"}],
+            "rooms": [{
+                "name": "AC", "ac": "climate.ac", "ac_target": "input_number.ac_target",
+                "sensor": "sensor.ac", "ac_system": "split",
+            }],
+        }
+        self.hass.states.async_set("schedule.ac", "off")
+        self.hass.states.async_set("sensor.outside", "22")
+        self.hass.states.async_set("input_select.ac_mode", "heat")
+        self.hass.states.async_set("input_number.ac_target", "21", {"min": 16, "max": 30, "step": 0.5})
+        self.hass.states.async_set("sensor.ac", "18")
+        self.hass.states.async_set("climate.ac", "off", {"temperature": 18})
+        async with self.runtime.lock:
+            snapshot = await self.runtime.configuration.async_load()
+            saved = await self.runtime.configuration.async_save(config, snapshot["revision"])
+            self.runtime.transition_monitor.update_configuration(saved)
+
+        @callback
+        def step_value(call):
+            state = self.hass.states.get(call.data["entity_id"])
+            value = float(state.state) + (0.5 if call.service == "increment" else -0.5)
+            self.hass.states.async_set(state.entity_id, str(value), dict(state.attributes), context=call.context)
+
+        for operation in ("increment", "decrement"):
+            self.hass.services.async_register("input_number", operation, step_value)
+
+        @callback
+        def select_service(call):
+            self.hass.states.async_set(call.data["entity_id"], call.data["option"], context=call.context)
+
+        self.hass.services.async_register("input_select", "select_option", select_service)
+        await self.hass.async_block_till_done()
+        await self.controller.async_activate(())
+        await self.hass.async_block_till_done()
+        await self.hass.services.async_call(
+            "input_number", "increment", {"entity_id": "input_number.ac_target"},
+            blocking=True, context=Context(user_id="user"),
+        )
+        await self.hass.async_block_till_done()
+        self.assertFalse(self.controller.external_review_required)
+        self.assertFalse(self.controller.pending_targets)
+        self.assertEqual(float(self.hass.states.get("input_number.ac_target").state), 21.5)
+
+    async def test_physical_radiator_adjustments_update_and_retain_target_helper(self):
+        @callback
+        def set_value(call):
+            self.hass.states.async_set(call.data["entity_id"], str(call.data["value"]), context=call.context)
+
+        self.hass.services.async_register("input_number", "set_value", set_value)
+        await self.controller.async_activate(LEGACY)
+        await self.hass.async_block_till_done()
+        for schedule, value in (("on", 19), ("off", 17)):
+            self.hass.states.async_set("schedule.heat", schedule)
+            await self.hass.async_block_till_done()
+            state = self.hass.states.get("climate.room")
+            self.hass.states.async_set(
+                state.entity_id, state.state, {**state.attributes, "temperature": value},
+            )
+            await self.hass.async_block_till_done()
+            self.assertFalse(self.controller.external_review_required)
+            self.assertFalse(self.controller.pending_targets)
+            self.assertEqual(float(self.hass.states.get("input_number.target").state), value)
+        self.assertEqual(self.hass.states.get("climate.room").state, "off")
+        self.hass.states.async_set("schedule.heat", "on")
+        await self.hass.async_block_till_done()
+        self.assertEqual(float(self.hass.states.get("input_number.target").state), 17)
+        self.assertEqual(self.hass.states.get("climate.room").attributes["temperature"], 17)
+
+    async def test_radiator_helper_state_change_is_ingested_without_service_call(self):
+        await self.controller.async_activate(LEGACY)
+        await self.hass.async_block_till_done()
+        self.hass.states.async_set("input_number.target", "19")
+        await self.hass.async_block_till_done()
+        self.assertFalse(self.controller.external_review_required)
+        self.assertFalse(self.controller.pending_targets)
+        self.assertEqual(self.hass.states.get("climate.room").attributes["temperature"], 19)
+        history = self.runtime.action_history.snapshot(datetime.now(timezone.utc))
+        self.assertTrue(any(
+            item["status"] == "observed" and item["entity_id"] == "input_number.target"
+            and item["value"] == 19 for item in history
+        ))
+
+    async def test_unconfirmed_radiator_helper_step_remains_held(self):
+        self.hass.states.async_set("input_number.target", "21", {"min": 5, "max": 30, "step": 0.5})
+        await self.controller.async_activate(LEGACY)
+        await self.hass.async_block_till_done()
+        self.hass.services.async_register("input_number", "decrement", lambda _call: None)
+        await self.hass.services.async_call(
+            "input_number", "decrement", {"entity_id": "input_number.target"}, blocking=True,
+        )
+        await self.hass.async_block_till_done()
+        self.assertFalse(self.controller.external_review_required)
+        self.assertEqual(self.controller.pending_targets["input_number.target"]["value"], 20.5)
+        self.assertEqual(float(self.hass.states.get("input_number.target").state), 21)
+        self.assertEqual(self.hass.states.get("climate.room").attributes["temperature"], 21)
+
+    async def test_new_physical_radiator_target_wins_during_helper_sync(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def set_value(call):
+            if call.data["value"] == 19:
+                entered.set()
+                await release.wait()
+            self.hass.states.async_set(call.data["entity_id"], str(call.data["value"]), context=call.context)
+
+        self.hass.services.async_register("input_number", "set_value", set_value)
+        await self.controller.async_activate(LEGACY)
+        await self.hass.async_block_till_done()
+        state = self.hass.states.get("climate.room")
+        self.hass.states.async_set(state.entity_id, state.state, {**state.attributes, "temperature": 19})
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            self.hass.states.async_set(state.entity_id, state.state, {**state.attributes, "temperature": 20})
+        finally:
+            release.set()
+        await asyncio.wait_for(self.hass.async_block_till_done(), 5)
+        self.assertFalse(self.controller.pending_targets)
+        self.assertFalse(self.controller.external_review_required)
+        self.assertEqual(float(self.hass.states.get("input_number.target").state), 20)
+        self.assertEqual(self.hass.states.get("climate.room").attributes["temperature"], 20)
+
+    async def test_failed_physical_radiator_helper_sync_remains_held(self):
+        await self.controller.async_activate(LEGACY)
+        await self.hass.async_block_till_done()
+        state = self.hass.states.get("climate.room")
+        with self.assertLogs("custom_components.climate_control_center.controller", level="ERROR"):
+            self.hass.states.async_set(state.entity_id, state.state, {**state.attributes, "temperature": 19})
+            await self.hass.async_block_till_done()
+        self.assertEqual(self.controller.pending_targets["input_number.target"]["value"], 19)
+        self.assertEqual(float(self.hass.states.get("input_number.target").state), 21)
+        self.assertEqual(self.hass.states.get("climate.room").attributes["temperature"], 19)
+        self.assertTrue(any("target helper could not be updated" in issue for issue in self.controller.issues))
+
+    async def test_radiator_ingestion_ignores_own_reports_and_reconnection_values(self):
+        await self.controller.async_activate(LEGACY)
+        await self.hass.async_block_till_done()
+        state = self.hass.states.get("climate.room")
+        self.hass.states.async_set(
+            state.entity_id, state.state, {**state.attributes, "current_temperature": 18},
+        )
+        await self.hass.async_block_till_done()
+        self.hass.states.async_set(state.entity_id, "unavailable", dict(state.attributes))
+        await self.hass.async_block_till_done()
+        self.hass.states.async_set(state.entity_id, state.state, {**state.attributes, "temperature": 19})
+        await self.hass.async_block_till_done()
+        self.assertEqual(float(self.hass.states.get("input_number.target").state), 21)
+        self.assertFalse(self.controller.pending_targets)
+        history = self.runtime.action_history.snapshot(datetime.now(timezone.utc))
+        self.assertFalse(any(item["mode"] == "external" for item in history))
+
+    async def test_ac_start_settings_are_paced_per_unit_and_outside_changes_do_not_hold_control(self):
+        config = {
+            "occupancy": "input_boolean.occupied", "ac_schedule": "schedule.ac",
+            "outdoor": "sensor.outside",
+            "systems": [{"id": "split", "name": "Split", "mode_helper": "input_select.mode"}],
+            "rooms": [{
+                "name": name, "ac": f"climate.{name}", "ac_target": "input_number.target",
+                "sensor": "sensor.room", "ac_system": "split",
+                "fan_mode": "auto", "swing_mode": "vertical", "swing_horizontal_mode": "left",
+            } for name in ("first", "second")],
+        }
+        attributes = {
+            "temperature": 18, "fan_mode": "low", "fan_modes": ["low", "auto"],
+            "swing_mode": "off", "swing_modes": ["off", "vertical"],
+            "swing_horizontal_mode": "off", "swing_horizontal_modes": ["off", "left"],
+        }
+        for name in ("first", "second"):
+            self.hass.states.async_set(f"climate.{name}", "off", attributes)
+        for entity_id, value in (("schedule.ac", "on"), ("sensor.outside", "22"),
+                                 ("sensor.room", "18"), ("input_select.mode", "heat")):
+            self.hass.states.async_set(entity_id, value)
+        async with self.runtime.lock:
+            snapshot = await self.runtime.configuration.async_load()
+            saved = await self.runtime.configuration.async_save(config, snapshot["revision"])
+            self.runtime.transition_monitor.update_configuration(saved)
+        await self.hass.async_block_till_done()
+        sent = []
+
+        @callback
+        def setting_service(call):
+            entity_id = call.data["entity_id"]
+            sent.append((entity_id, call.service, self.hass.loop.time()))
+            state = self.hass.states.get(entity_id)
+            self.hass.states.async_set(entity_id, state.state, {
+                **state.attributes, call.service.removeprefix("set_"): call.data[call.service.removeprefix("set_")],
+            }, context=call.context)
+
+        for operation in ("set_fan_mode", "set_swing_mode", "set_swing_horizontal_mode"):
+            self.hass.services.async_register("climate", operation, setting_service)
+
+        @callback
+        def select_service(call):
+            self.hass.states.async_set(call.data["entity_id"], call.data["option"], context=call.context)
+
+        self.hass.services.async_register("input_select", "select_option", select_service)
+        await self.controller.async_activate(())
+        await self.hass.async_block_till_done()
+        for name in ("first", "second"):
+            unit_calls = [call for call in sent if call[0] == f"climate.{name}"]
+            self.assertEqual([call[1] for call in unit_calls],
+                             ["set_fan_mode", "set_swing_mode", "set_swing_horizontal_mode"])
+            for previous, current in zip(unit_calls, unit_calls[1:]):
+                self.assertGreaterEqual(current[2] - previous[2], 1)
+            self.assertEqual(self.hass.states.get(f"climate.{name}").state, "heat")
+        first_times = [call[2] for call in sent if call[1] == "set_fan_mode"]
+        self.assertLess(max(first_times) - min(first_times), 1)
+        for operation, field, value in (
+            ("set_fan_mode", "fan_mode", "low"), ("set_swing_mode", "swing_mode", "off"),
+            ("set_swing_horizontal_mode", "swing_horizontal_mode", "off"),
+        ):
+            for _ in range(2):
+                await self.hass.services.async_call(
+                    "climate", operation, {"entity_id": "climate.first", field: value},
+                    blocking=True, context=Context(user_id="user"),
+                )
+                await self.hass.async_block_till_done()
+            self.assertFalse(self.controller.external_review_required)
+            self.assertEqual(self.hass.states.get("climate.first").attributes[field], value)
+        observations = await self.runtime.control_state.async_snapshot()
+        self.assertFalse(observations["manual_ac"])
+        snapshot = await self.runtime.configuration.async_load()
+        for field, value in (("fan_mode", "low"), ("swing_mode", "off"), ("swing_horizontal_mode", "off")):
+            self.assertEqual(snapshot["configuration"]["rooms"][0][field], value)
+        self.assertEqual(snapshot["configuration"]["rooms"][1]["fan_mode"], "auto")
+        self.assertEqual((await self.runtime.handover.async_snapshot())["revision"], snapshot["revision"])
+        with self.assertRaisesRegex(ValueError, "configuration changed"):
+            await self.controller.async_save_configuration(config, saved["revision"])
+        self.hass.states.async_set("schedule.ac", "off")
+        await self.hass.async_block_till_done()
+        state = self.hass.states.get("climate.first")
+        self.hass.states.async_set(state.entity_id, state.state, {
+            **state.attributes, "fan_mode": "auto", "swing_mode": "vertical",
+            "swing_horizontal_mode": "left",
+        })
+        await self.hass.async_block_till_done()
+        self.hass.states.async_set("schedule.ac", "on")
+        await self.hass.async_block_till_done()
+        for field, value in (("fan_mode", "low"), ("swing_mode", "off"), ("swing_horizontal_mode", "off")):
+            self.assertEqual(self.hass.states.get("climate.first").attributes[field], value)
+        self.assertIsNone(self.controller.last_error)
+        snapshot = await self.runtime.configuration.async_load()
+        snapshot["configuration"]["rooms"][0]["fan_mode"] = "auto"
+        edited = await self.controller.async_save_configuration(snapshot["configuration"], snapshot["revision"])
+        self.assertEqual(edited["configuration"]["rooms"][0]["fan_mode"], "auto")
+        edited["configuration"]["rooms"][0]["fan_mode"] = ""
+        cleared = await self.controller.async_save_configuration(edited["configuration"], edited["revision"])
+        self.assertNotIn("fan_mode", cleared["configuration"]["rooms"][0])
+
+    async def test_outside_ac_settings_update_setup_when_initially_unset(self):
+        config = {
+            "occupancy": "input_boolean.occupied", "ac_schedule": "schedule.ac",
+            "outdoor": "sensor.outside",
+            "systems": [{"id": "split", "name": "Split", "mode_helper": "input_select.ac_mode"}],
+            "rooms": [{
+                "name": "AC", "ac": "climate.ac", "ac_target": "input_number.ac_target",
+                "sensor": "sensor.ac", "ac_system": "split",
+            }],
+        }
+        attributes = {
+            "temperature": 21, "fan_mode": "low", "fan_modes": ["low", "auto"],
+            "swing_mode": "off", "swing_modes": ["off", "vertical"],
+            "swing_horizontal_mode": "off", "swing_horizontal_modes": ["off", "left"],
+        }
+        self.hass.states.async_set("schedule.ac", "off")
+        self.hass.states.async_set("input_select.ac_mode", "heat")
+        self.hass.states.async_set("sensor.outside", "22")
+        self.hass.states.async_set("sensor.ac", "18")
+        self.hass.states.async_set("input_number.ac_target", "21")
+        self.hass.states.async_set("climate.ac", "off", attributes)
+        async with self.runtime.lock:
+            snapshot = await self.runtime.configuration.async_load()
+            saved = await self.runtime.configuration.async_save(config, snapshot["revision"])
+            self.runtime.transition_monitor.update_configuration(saved)
+        await self.hass.async_block_till_done()
+
+        @callback
+        def setting_service(call):
+            field = call.service.removeprefix("set_")
+            state = self.hass.states.get(call.data["entity_id"])
+            self.hass.states.async_set(
+                state.entity_id, state.state, {**state.attributes, field: call.data[field]},
+                context=call.context,
+            )
+
+        for operation in ("set_fan_mode", "set_swing_mode", "set_swing_horizontal_mode"):
+            self.hass.services.async_register("climate", operation, setting_service)
+
+        @callback
+        def select_service(call):
+            self.hass.states.async_set(call.data["entity_id"], call.data["option"], context=call.context)
+
+        self.hass.services.async_register("input_select", "select_option", select_service)
+        await self.controller.async_activate(())
+        await self.hass.async_block_till_done()
+        selected = (
+            ("set_fan_mode", "fan_mode", "auto"),
+            ("set_swing_mode", "swing_mode", "vertical"),
+            ("set_swing_horizontal_mode", "swing_horizontal_mode", "left"),
+        )
+        for operation, field, value in selected:
+            await self.hass.services.async_call(
+                "climate", operation, {"entity_id": "climate.ac", field: value},
+                blocking=True, context=Context(user_id="user"),
+            )
+        await self.hass.async_block_till_done()
+        self.assertFalse(self.controller.external_review_required)
+        handover = await self.runtime.handover.async_load()
+        snapshot = await self.runtime.configuration.async_load()
+        for _, field, value in selected:
+            self.assertEqual(snapshot["configuration"]["rooms"][0][field], value)
+        self.assertEqual(handover["revision"], snapshot["revision"])
+
+        await self.controller.async_deactivate()
+        inactive = await self.runtime.handover.async_load()
+        self.assertFalse(inactive["active"])
+        self.assertEqual((await self.runtime.configuration.async_load()), snapshot)
+        await self.controller.async_activate(())
+        await self.hass.async_block_till_done()
+        self.hass.states.async_set("schedule.ac", "on")
+        await self.hass.async_block_till_done()
+        current = self.hass.states.get("climate.ac")
+        for field, value in (
+            ("fan_mode", "auto"), ("swing_mode", "vertical"),
+            ("swing_horizontal_mode", "left"),
+        ):
+            self.assertEqual(current.attributes[field], value)
 
     async def test_occupancy_service_delays_shutdown_and_return_restores_scheduled_control(self):
         config = {
@@ -630,7 +1008,7 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
 
     async def restart_for_auto_recovery(
         self, *, schedule="on", legacy_on=False, target=True, startup_command=False, paused=False,
-        legacy=LEGACY,
+        legacy=LEGACY, startup_occupancy=False,
     ):
         await self.controller.async_activate(legacy)
         await self.hass.async_block_till_done()
@@ -672,6 +1050,24 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
             )
 
         self.hass.services.async_register("climate", "set_hvac_mode", mode_service)
+        if startup_occupancy:
+            @callback
+            def occupancy_service(call):
+                current = self.hass.states.get("input_boolean.occupied")
+                if call.service == "toggle":
+                    value = "off" if current.state == "on" else "on"
+                else:
+                    value = "on" if call.service == "turn_on" else "off"
+                self.hass.states.async_set("input_boolean.occupied", value, context=call.context)
+
+            for operation in ("turn_on", "turn_off", "toggle"):
+                self.hass.services.async_register("input_boolean", operation, occupancy_service)
+                await self.hass.services.async_call(
+                    "input_boolean", operation,
+                    {"entity_id": ["input_boolean.occupied"] if operation == "toggle" else "input_boolean.occupied"},
+                    blocking=True,
+                )
+                await self.hass.async_block_till_done()
         if startup_command:
             await self.hass.services.async_call(
                 "climate", "set_hvac_mode",
@@ -688,6 +1084,51 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.controller.recovery_required)
         self.assertEqual(self.hass.states.get("climate.room").state, "off")
         self.assertEqual(self.hass.states.get("climate.boiler").state, "off")
+
+    async def test_auto_recovery_accepts_explicit_occupancy_commands_during_startup(self):
+        await self.restart_for_auto_recovery(schedule="off", startup_occupancy=True)
+        self.assertTrue(self.controller.enabled)
+        self.assertFalse(self.controller.external_review_required)
+        self.assertFalse(self.controller.recovery_required)
+        self.assertEqual(self.hass.states.get("climate.room").state, "off")
+        self.assertEqual(self.hass.states.get("climate.boiler").state, "off")
+
+    async def test_handover_accepts_explicit_occupancy_command(self):
+        @callback
+        def occupancy_service(call):
+            self.hass.states.async_set("input_boolean.occupied", "on", context=call.context)
+
+        self.hass.services.async_register("input_boolean", "turn_on", occupancy_service)
+        original_arm = self.runtime.handover.async_arm
+
+        async def arm(*args, **kwargs):
+            await original_arm(*args, **kwargs)
+            await self.hass.services.async_call(
+                "input_boolean", "turn_on", {"entity_id": "input_boolean.occupied"}, blocking=True,
+            )
+            await self.hass.async_block_till_done()
+
+        with patch.object(self.runtime.handover, "async_arm", side_effect=arm):
+            await self.controller.async_activate(LEGACY)
+        await self.hass.async_block_till_done()
+        self.assertTrue(self.controller.enabled)
+        self.assertFalse(self.controller.external_review_required)
+
+    async def test_occupancy_commands_with_mixed_or_ambiguous_targets_still_require_review(self):
+        self.controller._occupancy = "input_boolean.occupied"
+        self.controller._relevant = {"input_boolean.occupied"}
+        for handler in (self.controller._service_called, self.controller._handover_service_called):
+            for data in (
+                {"entity_id": ["input_boolean.occupied", "input_boolean.other"]},
+                {"entity_id": "input_boolean.occupied", "area_id": "house"},
+                {},
+            ):
+                with self.subTest(handler=handler.__name__, data=data):
+                    self.controller._external_call_review = False
+                    handler(Event("call_service", {
+                        "domain": "input_boolean", "service": "turn_on", "service_data": data,
+                    }))
+                    self.assertTrue(self.controller.external_review_required)
 
     async def test_auto_recovery_supports_a_handover_without_legacy_automations(self):
         await self.restart_for_auto_recovery(schedule="off", legacy=())
@@ -1650,6 +2091,23 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         entries = self.runtime.action_history.snapshot(datetime.now(timezone.utc))
         self.assertFalse(any(entry["mode"] == "external" for entry in entries))
 
+    async def test_stale_outside_command_review_does_not_release_pause(self):
+        self.hass.services.async_register("climate", "manual_test", lambda _call: None)
+        await self.controller.async_activate(LEGACY)
+        await self.hass.async_block_till_done()
+        await self.hass.services.async_call(
+            "climate", "manual_test", {"entity_id": "climate.room"}, blocking=True,
+        )
+        await self.hass.async_block_till_done()
+        reviewed = self.controller.external_commands
+        await self.hass.services.async_call(
+            "climate", "manual_test", {"entity_id": "climate.room"}, blocking=True,
+        )
+        await self.hass.async_block_till_done()
+        with self.assertRaisesRegex(ValueError, "commands changed"):
+            await self.controller.async_resume_after_external_review(expected_commands=reviewed)
+        self.assertTrue(self.controller.external_review_required)
+
     async def test_unrelated_light_command_during_handover_does_not_block_control(self):
         entered, release = asyncio.Event(), asyncio.Event()
         original = self.runtime.handover.async_arm
@@ -1722,6 +2180,267 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.controller.pending_targets)
         history = self.runtime.action_history.snapshot(datetime.now(timezone.utc))
         self.assertTrue(any(entry["status"] == "observed" and entry["entity_id"] == "input_number.target" for entry in history))
+
+    async def test_direct_target_survives_older_inflight_controller_temperature(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        @callback
+        def set_value(call):
+            self.hass.states.async_set(call.data["entity_id"], str(call.data["value"]), context=call.context)
+
+        async def set_temperature(call):
+            if call.data["temperature"] == 22:
+                entered.set()
+                await release.wait()
+            state = self.hass.states.get(call.data["entity_id"])
+            self.hass.states.async_set(
+                state.entity_id, state.state, {**state.attributes, "temperature": call.data["temperature"]},
+                context=call.context,
+            )
+
+        self.hass.services.async_register("input_number", "set_value", set_value)
+        await self.controller.async_activate(LEGACY)
+        await self.hass.async_block_till_done()
+        self.hass.services.async_register("climate", "set_temperature", set_temperature)
+        self.hass.states.async_set("input_number.target", "22")
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            await self.hass.services.async_call(
+                "climate", "set_temperature", {"entity_id": "climate.room", "temperature": 17},
+                context=Context(user_id="user"), blocking=True,
+            )
+        finally:
+            release.set()
+        await asyncio.wait_for(self.hass.async_block_till_done(), 5)
+        self.assertFalse(self.controller.pending_targets)
+        self.assertEqual(float(self.hass.states.get("input_number.target").state), 17)
+        self.assertEqual(self.hass.states.get("climate.room").attributes["temperature"], 17)
+
+    async def test_later_outside_report_prevents_automatic_target_repair(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        @callback
+        def set_value(call):
+            self.hass.states.async_set(call.data["entity_id"], str(call.data["value"]), context=call.context)
+
+        async def set_temperature(call):
+            if call.data["temperature"] == 22:
+                entered.set()
+                await release.wait()
+            state = self.hass.states.get(call.data["entity_id"])
+            self.hass.states.async_set(
+                state.entity_id, state.state, {**state.attributes, "temperature": call.data["temperature"]},
+                context=call.context,
+            )
+
+        self.hass.services.async_register("input_number", "set_value", set_value)
+        await self.controller.async_activate(LEGACY)
+        await self.hass.async_block_till_done()
+        self.hass.services.async_register("climate", "set_temperature", set_temperature)
+        self.hass.states.async_set("input_number.target", "22")
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            await self.hass.services.async_call(
+                "climate", "set_temperature", {"entity_id": "climate.room", "temperature": 17},
+                context=Context(user_id="user"), blocking=True,
+            )
+            state = self.hass.states.get("climate.room")
+            self.hass.states.async_set(
+                state.entity_id, state.state, {**state.attributes, "temperature": 20},
+                context=Context(user_id="user"),
+            )
+            async def wait_for_mismatch():
+                while "input_number.target" not in self.controller._target_report_mismatches:
+                    await asyncio.sleep(0)
+            await asyncio.wait_for(wait_for_mismatch(), 2)
+        finally:
+            release.set()
+        await asyncio.wait_for(self.hass.async_block_till_done(), 5)
+        self.assertIn("input_number.target", self.controller.pending_targets)
+        self.assertEqual(float(self.hass.states.get("input_number.target").state), 22)
+        state = self.hass.states.get("climate.room")
+        self.hass.states.async_set(
+            state.entity_id, state.state, {**state.attributes, "temperature": 17},
+            context=Context(user_id="user"),
+        )
+        await self.hass.async_block_till_done()
+        self.assertFalse(self.controller.pending_targets)
+        self.assertEqual(float(self.hass.states.get("input_number.target").state), 17)
+
+    @without_state_reports
+    async def test_review_can_retry_or_accept_reported_direct_target(self):
+        @callback
+        def set_value(call):
+            self.hass.states.async_set(call.data["entity_id"], str(call.data["value"]), context=call.context)
+
+        self.hass.services.async_register("input_number", "set_value", set_value)
+        await self.controller.async_activate(LEGACY)
+        await self.hass.async_block_till_done()
+        self.hass.services.async_register("climate", "set_temperature", lambda _call: None)
+        await self.hass.services.async_call(
+            "climate", "set_temperature", {"entity_id": "climate.room", "temperature": 17},
+            blocking=True,
+        )
+        await self.hass.async_block_till_done()
+        pending = self.controller.pending_targets
+        with self.assertRaisesRegex(ValueError, "reported target changed"):
+            await self.controller.async_resume_after_target_review(
+                expected=pending, resolution="reported", reported=19,
+            )
+        self.assertEqual(self.controller.pending_targets, pending)
+        await self.controller.async_resume_after_target_review(
+            expected=pending, resolution="reported", reported=21,
+        )
+        await self.hass.async_block_till_done()
+        self.assertFalse(self.controller.pending_targets)
+        self.assertEqual(float(self.hass.states.get("input_number.target").state), 21)
+        self.assertEqual(self.hass.states.get("climate.room").attributes["temperature"], 21)
+
+        await self.hass.services.async_call(
+            "climate", "set_temperature", {"entity_id": "climate.room", "temperature": 17},
+            blocking=True,
+        )
+        await self.hass.async_block_till_done()
+        pending = self.controller.pending_targets
+        with self.assertRaisesRegex(ValueError, "requested target is not confirmed"):
+            await self.controller.async_resume_after_target_review(
+                expected=pending, resolution="retry", reported=21,
+            )
+        self.assertEqual(self.controller.pending_targets, pending)
+
+        @callback
+        def set_temperature(call):
+            state = self.hass.states.get(call.data["entity_id"])
+            self.hass.states.async_set(
+                state.entity_id, state.state, {**state.attributes, "temperature": call.data["temperature"]},
+                context=call.context,
+            )
+
+        self.hass.services.async_register("climate", "set_temperature", set_temperature)
+        await self.controller.async_resume_after_target_review(
+            expected=pending, resolution="retry", reported=21,
+        )
+        await self.hass.async_block_till_done()
+        self.assertFalse(self.controller.pending_targets)
+        self.assertEqual(float(self.hass.states.get("input_number.target").state), 17)
+        self.assertEqual(self.hass.states.get("climate.room").attributes["temperature"], 17)
+
+    @without_state_reports
+    async def test_new_target_during_review_retry_remains_held(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+        await self.controller.async_activate(LEGACY)
+        await self.hass.async_block_till_done()
+        self.hass.services.async_register("climate", "set_temperature", lambda _call: None)
+        await self.hass.services.async_call(
+            "climate", "set_temperature", {"entity_id": "climate.room", "temperature": 17},
+            blocking=True,
+        )
+        await self.hass.async_block_till_done()
+        pending = self.controller.pending_targets
+
+        async def set_temperature(call):
+            if call.data["temperature"] == 17:
+                entered.set()
+                await release.wait()
+            state = self.hass.states.get(call.data["entity_id"])
+            self.hass.states.async_set(
+                state.entity_id, state.state, {**state.attributes, "temperature": call.data["temperature"]},
+                context=call.context,
+            )
+
+        self.hass.services.async_register("climate", "set_temperature", set_temperature)
+        review = asyncio.create_task(self.controller.async_resume_after_target_review(
+            expected=pending, resolution="retry", reported=21,
+        ))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            await self.hass.services.async_call(
+                "climate", "set_temperature", {"entity_id": "climate.room", "temperature": 19},
+                blocking=True,
+            )
+        finally:
+            release.set()
+        with self.assertRaisesRegex(ValueError, "changed during target review"):
+            await review
+        await self.hass.async_block_till_done()
+        self.assertEqual(self.controller.pending_targets["input_number.target"]["value"], 19)
+        self.assertEqual(float(self.hass.states.get("input_number.target").state), 21)
+
+    @without_state_reports
+    async def test_target_review_explains_helper_command_pause_and_preserves_target(self):
+        @callback
+        def set_value(call):
+            self.hass.states.async_set(call.data["entity_id"], str(call.data["value"]), context=call.context)
+
+        self.hass.services.async_register("input_number", "set_value", set_value)
+        await self.controller.async_activate(LEGACY)
+        await self.hass.async_block_till_done()
+        self.hass.services.async_register("climate", "set_temperature", lambda _call: None)
+        self.hass.services.async_register("input_number", "decrement", lambda _call: None)
+        await self.hass.services.async_call(
+            "climate", "set_temperature", {"entity_id": "climate.room", "temperature": 17},
+            blocking=True,
+        )
+        await self.hass.async_block_till_done()
+        pending = self.controller.pending_targets
+        await self.hass.services.async_call(
+            "input_number", "decrement", {"entity_id": "input_number.target"}, blocking=True,
+        )
+        await self.hass.async_block_till_done()
+        for resolution in ("retry", "reported"):
+            with self.subTest(resolution=resolution):
+                with self.assertRaisesRegex(ValueError, "Review outside commands before resolving targets"):
+                    await self.controller.async_resume_after_target_review(
+                        expected=pending, resolution=resolution, reported=21,
+                    )
+                self.assertEqual(self.controller.pending_targets, pending)
+                self.assertTrue(self.controller.external_review_required)
+        await self.controller.async_resume_after_external_review(
+            expected_commands=self.controller.external_commands,
+        )
+        await self.controller.async_resume_after_target_review(
+            expected=pending, resolution="reported", reported=21,
+        )
+        await self.hass.async_block_till_done()
+        self.assertFalse(self.controller.pending_targets)
+
+    @without_state_reports
+    async def test_review_resolves_an_unconfirmed_helper_target(self):
+        await self.controller.async_activate(LEGACY)
+        await self.hass.async_block_till_done()
+        self.hass.services.async_register("input_number", "set_value", lambda _call: None)
+        await self.hass.services.async_call(
+            "input_number", "set_value", {"entity_id": "input_number.target", "value": 17},
+            blocking=True,
+        )
+        await self.hass.async_block_till_done()
+        pending = self.controller.pending_targets
+        with self.assertRaisesRegex(ValueError, "requested target is not confirmed"):
+            await self.controller.async_resume_after_target_review(
+                expected=pending, resolution="retry", reported=21,
+            )
+        self.assertEqual(self.controller.pending_targets, pending)
+        self.controller._pending_modes["climate.room"] = {
+            "mode": "heat", "schedule": "schedule.heat", "at": datetime.now(timezone.utc).isoformat(),
+        }
+        with self.assertRaisesRegex(ValueError, "pending mode changes"):
+            await self.controller.async_resume_after_target_review(
+                expected=pending, resolution="reported", reported=21,
+            )
+        self.controller._pending_modes.clear()
+        self.controller._recovery_holds.add("climate.room")
+        with self.assertRaisesRegex(ValueError, "interrupted recovery"):
+            await self.controller.async_resume_after_target_review(
+                expected=pending, resolution="retry", reported=21,
+            )
+        self.controller._recovery_holds.clear()
+        self.assertEqual(self.controller.pending_targets, pending)
+        await self.controller.async_resume_after_target_review(
+            expected=pending, resolution="reported", reported=21,
+        )
+        await self.hass.async_block_till_done()
+        self.assertFalse(self.controller.pending_targets)
+        self.assertEqual(float(self.hass.states.get("input_number.target").state), 21)
 
     @without_state_reports
     async def test_direct_temperature_is_held_then_synchronized_to_helper(self):
@@ -2581,6 +3300,12 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         self.hass.services.async_register("input_select", "select_option", select)
         self.hass.services.async_register("input_boolean", "turn_on", toggle)
         self.hass.services.async_register("input_boolean", "turn_off", toggle)
+
+        @callback
+        def set_value(call):
+            self.hass.states.async_set(call.data["entity_id"], str(call.data["value"]), context=call.context)
+
+        self.hass.services.async_register("input_number", "set_value", set_value)
         async with self.runtime.lock:
             snapshot = await self.runtime.configuration.async_load()
             saved = await self.runtime.configuration.async_save(config, snapshot["revision"])
@@ -2591,6 +3316,15 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.hass.states.get("climate.ac").state, "heat")
         self.assertEqual(self.hass.states.get("input_select.mode").state, "heat")
         await self.hass.services.async_call(
+            "climate", "set_temperature", {"entity_id": "climate.ac", "temperature": 19.5},
+            context=Context(user_id="user"), blocking=True,
+        )
+        await self.hass.async_block_till_done()
+        self.assertEqual(float(self.hass.states.get("input_number.ac").state), 19.5)
+        self.assertFalse(self.controller.pending_targets)
+        self.assertFalse((await self.runtime.control_state.async_snapshot())["manual_ac"])
+        self.assertEqual(self.hass.states.get("input_boolean.override").state, "off")
+        await self.hass.services.async_call(
             "climate", "set_hvac_mode", {"entity_id": "climate.ac", "hvac_mode": "cool"},
             context=Context(user_id="user"), blocking=True,
         )
@@ -2599,9 +3333,233 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.controller.pending_modes)
         self.assertEqual(self.hass.states.get("climate.ac").state, "cool")
         self.assertEqual(self.hass.states.get("input_boolean.override").state, "on")
+        await self.hass.services.async_call(
+            "climate", "set_temperature", {"entity_id": "climate.ac", "temperature": 20.5},
+            context=Context(user_id="user"), blocking=True,
+        )
+        await self.hass.async_block_till_done()
+        self.assertEqual(float(self.hass.states.get("input_number.ac").state), 20.5)
+        self.assertEqual(self.hass.states.get("input_boolean.override").state, "on")
         self.hass.states.async_set("input_boolean.override", "off", context=Context(user_id="user"))
         await self.hass.async_block_till_done()
         self.assertEqual(self.hass.states.get("climate.ac").state, "cool")
+        self.hass.states.async_set("schedule.ac", "off")
+        await self.hass.async_block_till_done()
+        await self.hass.services.async_call(
+            "climate", "set_temperature", {"entity_id": "climate.ac", "temperature": 18.5},
+            context=Context(user_id="user"), blocking=True,
+        )
+        await self.hass.async_block_till_done()
+        self.assertEqual(float(self.hass.states.get("input_number.ac").state), 18.5)
+        self.assertEqual(self.hass.states.get("climate.ac").state, "off")
+        self.assertEqual(self.hass.states.get("input_boolean.override").state, "off")
+        self.assertFalse((await self.runtime.control_state.async_snapshot())["manual_ac"])
+
+    async def _exercise_timed_ac_override(self, final_schedule):
+        config = {
+            "occupancy": "input_boolean.occupied", "ac_schedule": "schedule.ac",
+            "outdoor": "sensor.outside",
+            "systems": [{"id": "split", "name": "Split", "mode_helper": "input_select.mode"}],
+            "rooms": [{"name": "Room", "ac": "climate.ac", "ac_target": "input_number.ac",
+                       "sensor": "sensor.room", "override": "input_boolean.override", "ac_system": "split"}],
+        }
+        for entity, state, attributes in (
+            ("schedule.ac", "on", {}), ("sensor.outside", "22", {}),
+            ("sensor.room", "19", {}), ("input_number.ac", "22", {}),
+            ("input_select.mode", "idle", {}), ("input_boolean.override", "on", {}),
+            ("climate.ac", "off", {"temperature": 22}),
+        ):
+            self.hass.states.async_set(entity, state, attributes)
+        helper_id = None if final_schedule == "helperless" else "input_boolean.override"
+        if helper_id is None:
+            del config["rooms"][0]["override"]
+        if final_schedule == "shared":
+            config["rooms"].append({**config["rooms"][0], "name": "Other", "ac": "climate.other"})
+            self.hass.states.async_set("climate.other", "off", {"temperature": 22})
+
+        @callback
+        def toggle(call):
+            self.hass.states.async_set(
+                call.data["entity_id"], "on" if call.service == "turn_on" else "off", context=call.context,
+            )
+
+        @callback
+        def select(call):
+            self.hass.states.async_set(call.data["entity_id"], call.data["option"], context=call.context)
+
+        self.hass.services.async_register("input_boolean", "turn_on", toggle)
+        self.hass.services.async_register("input_boolean", "turn_off", toggle)
+        self.hass.services.async_register("input_select", "select_option", select)
+        async with self.runtime.lock:
+            snapshot = await self.runtime.configuration.async_load()
+            saved = await self.runtime.configuration.async_save(config, snapshot["revision"])
+            self.runtime.transition_monitor.update_configuration(saved)
+        await self.hass.async_block_till_done()
+        await self.controller.async_activate(LEGACY)
+        await self.hass.async_block_till_done()
+        if final_schedule == "helperless":
+            await self.hass.services.async_call(
+                "climate", "set_hvac_mode", {"entity_id": "climate.ac", "hvac_mode": "off"},
+                context=Context(user_id="user"), blocking=True,
+            )
+            await self.hass.async_block_till_done()
+        local_now = datetime.now(timezone.utc)
+        future = local_now + timedelta(hours=1)
+        selected = f"{future.hour:02}:{future.minute // 5 * 5:02}"
+        if final_schedule == "shared":
+            with self.assertRaisesRegex(ValueError, "unshared"):
+                await self.controller.async_set_manual_override_end(
+                    "climate.ac", selected, expected_helper="input_boolean.override",
+                )
+            return
+        if final_schedule == "saveerror":
+            with (
+                patch.object(self.runtime.handover, "async_set_mode_state", new=AsyncMock(side_effect=RuntimeError("storage failure"))),
+                self.assertLogs("custom_components.climate_control_center.controller", level="ERROR"),
+                self.assertRaisesRegex(RuntimeError, "storage failure"),
+            ):
+                await self.controller.async_set_manual_override_end(
+                    "climate.ac", selected, expected_helper=helper_id,
+                )
+            self.assertFalse(self.controller.enabled)
+            self.assertTrue(self.controller.recovery_required)
+            return
+        callbacks = []
+
+        def track_deadline(_hass, callback, _deadline):
+            self.assertTrue(is_callback(callback))
+            callbacks.append(callback)
+            return lambda: None
+
+        with patch(
+            "custom_components.climate_control_center.controller.async_track_point_in_utc_time",
+            side_effect=track_deadline,
+        ):
+            until = await self.controller.async_set_manual_override_end(
+                "climate.ac", selected, expected_helper=helper_id,
+            )
+            with self.assertRaises(ValueError):
+                await self.controller.async_set_manual_override_end(
+                    "climate.ac", "06:03", expected_helper=helper_id,
+                )
+            await self.controller.async_set_manual_override_end(
+                "climate.ac", None, expected_helper=helper_id,
+            )
+            self.assertNotIn("until", self.controller.manual_modes["climate.ac"])
+            self.assertEqual(self.hass.states.get("input_boolean.override").state, "on")
+            until = await self.controller.async_set_manual_override_end(
+                "climate.ac", selected, expected_helper=helper_id,
+            )
+        self.assertIn("until", (await self.runtime.handover.async_snapshot())["manual_modes"]["climate.ac"])
+        if final_schedule == "off":
+            changed = {**config, "rooms": [
+                config["rooms"][0],
+                {**config["rooms"][0], "name": "Other", "ac": "climate.other"},
+            ]}
+            with self.assertRaisesRegex(ValueError, "cannot be shared"):
+                await self.controller.async_save_configuration(changed, saved["revision"])
+        self.hass.states.async_set("schedule.ac", "off")
+        await self.hass.async_block_till_done()
+        if final_schedule in ("off", "restart"):
+            await async_unload_entry(self.hass, Mock())
+            if final_schedule == "restart":
+                self.hass.data["climate_control_center.boot_id"] = "0" * 32
+            await async_setup_entry(self.hass, Mock())
+            self.runtime = self.hass.data["climate_control_center"]
+            self.controller = self.runtime.controller
+            await self.hass.async_block_till_done()
+            with patch(
+                "custom_components.climate_control_center.controller.async_track_point_in_utc_time",
+                side_effect=track_deadline,
+            ):
+                await self.controller.async_resume_handover_after_review()
+                await self.hass.async_block_till_done()
+            if final_schedule == "restart":
+                self.assertIn("climate.ac", self.controller.pending_modes)
+                self.assertNotIn("climate.ac", self.controller.manual_modes)
+                if helper_id:
+                    self.assertEqual(self.hass.states.get("input_boolean.override").state, "on")
+                self.assertEqual(self.hass.states.get("climate.ac").state, "off")
+                return
+            self.assertEqual(self.controller.manual_modes["climate.ac"]["until"], until)
+        if final_schedule in ("on", "manualchange"):
+            self.hass.states.async_set("schedule.ac", "on")
+            await self.hass.async_block_till_done()
+        if final_schedule == "passive":
+            self.hass.states.async_set("climate.ac", "heat", {"temperature": 22})
+            await self.hass.async_block_till_done()
+        if final_schedule == "manualchange":
+            await self.hass.services.async_call(
+                "climate", "set_hvac_mode", {"entity_id": "climate.ac", "hvac_mode": "heat"},
+                context=Context(user_id="user"), blocking=True,
+            )
+            await self.hass.async_block_till_done()
+            self.assertEqual(self.controller.manual_modes["climate.ac"]["until"], until)
+            self.assertNotIn("behavior", self.controller.manual_modes["climate.ac"])
+        self.assertEqual(
+            self.hass.states.get("climate.ac").state,
+            "heat" if final_schedule in ("passive", "manualchange") else "off",
+        )
+        self.assertEqual(self.hass.states.get("input_boolean.override").state, "on")
+        self.assertIn("climate.ac", self.controller.manual_modes)
+        self.assertIn("climate.ac", self.controller._timed_mode_timers)
+        self.controller._track_occupancy(self.hass.states.get("input_boolean.occupied"))
+        self.assertIn("climate.ac", self.controller._timed_mode_timers)
+        if final_schedule == "error":
+            self.hass.services.async_register("input_boolean", "turn_off", lambda _call: None)
+            with (
+                patch(
+                    "custom_components.climate_control_center.controller.dt_util.utcnow",
+                    return_value=datetime.fromisoformat(until) + timedelta(seconds=1),
+                ),
+                self.assertLogs("custom_components.climate_control_center.controller", level="ERROR"),
+            ):
+                callbacks[-1](datetime.fromisoformat(until))
+                await self.hass.async_block_till_done()
+            self.assertFalse(self.controller.enabled)
+            self.assertIn("climate.ac", self.controller.manual_modes)
+            self.assertIn("until", (await self.runtime.handover.async_snapshot())["manual_modes"]["climate.ac"])
+            return
+        with patch(
+            "custom_components.climate_control_center.controller.dt_util.utcnow",
+            return_value=datetime.fromisoformat(until) + timedelta(seconds=1),
+        ):
+            callbacks[-1](datetime.fromisoformat(until))
+            await self.hass.async_block_till_done()
+        if helper_id:
+            self.assertEqual(self.hass.states.get("input_boolean.override").state, "off")
+        self.assertNotIn("climate.ac", self.controller.manual_modes)
+        self.assertEqual(
+            self.hass.states.get("climate.ac").state,
+            "heat" if final_schedule in ("on", "manualchange") else "off",
+        )
+
+    async def test_timed_override_ends_into_schedule_off(self):
+        await self._exercise_timed_ac_override("off")
+
+    async def test_timed_override_ends_into_schedule_on(self):
+        await self._exercise_timed_ac_override("on")
+
+    async def test_timed_override_failure_stops_control_and_keeps_record(self):
+        await self._exercise_timed_ac_override("error")
+
+    async def test_timed_helper_override_does_not_force_its_initial_mode(self):
+        await self._exercise_timed_ac_override("passive")
+
+    async def test_timed_override_retains_deadline_after_a_new_manual_mode(self):
+        await self._exercise_timed_ac_override("manualchange")
+
+    async def test_timed_override_requires_review_after_restart(self):
+        await self._exercise_timed_ac_override("restart")
+
+    async def test_timed_override_rejects_shared_helpers(self):
+        await self._exercise_timed_ac_override("shared")
+
+    async def test_timed_override_without_helper(self):
+        await self._exercise_timed_ac_override("helperless")
+
+    async def test_timed_override_storage_failure_stops_control(self):
+        await self._exercise_timed_ac_override("saveerror")
 
     async def test_control_rejects_ac_without_a_multisplit_mode_helper(self):
         config = {

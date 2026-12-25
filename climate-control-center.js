@@ -5,6 +5,7 @@ const CLIMATE_CENTER_MEDIA_CACHE_MS = 23 * 60 * 60 * 1000;
 const CLIMATE_CENTER_PICKER_LIMIT = 80;
 const CLIMATE_CENTER_PREVIEW_REFRESH_MS = 30000;
 const CLIMATE_CENTER_PREVIEW_DEBOUNCE_MS = 300;
+const CLIMATE_CENTER_AC_SETTINGS = ["fan_mode", "swing_mode", "swing_horizontal_mode"];
 let ccChartSequence = 0;
 
 function ccTemperatureColor(temperature, target) {
@@ -114,7 +115,9 @@ class ClimateControlCenter extends HTMLElement {
     this._scheduleRequest = 0;
     this._nextScheduleCache = null;
     this._schedule = null;
+    this._scheduleDay = null;
     this._scheduleSnapshot = null;
+    this._scheduleExit = null;
     this._scheduleKind = "heating";
     this._error = "";
     this._loading = false;
@@ -126,9 +129,44 @@ class ClimateControlCenter extends HTMLElement {
     this._sharedConfiguration = null;
     this._sharedRevision = null;
     this._sharedLoading = false;
+    this._controlOverrides = null;
+    this._overrideEditor = null;
     this.shadowRoot.addEventListener("click", (event) => this._click(event));
     this.shadowRoot.addEventListener("change", (event) => this._change(event));
     this.shadowRoot.addEventListener("input", (event) => this._setupInput(event));
+    this.shadowRoot.addEventListener("keydown", (event) => {
+      if (this._overrideEditor) {
+        if (event.key === "Escape" && !this._busy) {
+          event.preventDefault();
+          this._overrideEditor = null;
+          this._render();
+          this.shadowRoot.querySelector('[data-action="override-end-open"]')?.focus();
+        } else if (event.key === "Tab") {
+          const controls = [...this.shadowRoot.querySelectorAll(".override-dialog input, .override-dialog button:not(:disabled)")];
+          if (controls.length) {
+            event.preventDefault();
+            const current = controls.indexOf(this.shadowRoot.activeElement);
+            const index = event.shiftKey ? (current <= 0 ? controls.length - 1 : current - 1) : (current + 1) % controls.length;
+            controls[index].focus();
+          }
+        }
+        return;
+      }
+      if (!this._scheduleExit) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        this._scheduleExit = null;
+        this._render();
+        this.shadowRoot.querySelector('[data-action="cancel-schedule"]')?.focus();
+      } else if (event.key === "Tab") {
+        const buttons = [...this.shadowRoot.querySelectorAll(".schedule-confirm button")];
+        if (!buttons.length) return;
+        event.preventDefault();
+        const current = buttons.indexOf(this.shadowRoot.activeElement);
+        const index = event.shiftKey ? (current <= 0 ? buttons.length - 1 : current - 1) : (current + 1) % buttons.length;
+        buttons[index].focus();
+      }
+    });
     this.shadowRoot.addEventListener("toggle", (event) => {
       if (event.target.matches?.("details.setup-picker") && event.target.open) {
         event.target.querySelector("input")?.focus();
@@ -175,6 +213,7 @@ class ClimateControlCenter extends HTMLElement {
     }, CLIMATE_CENTER_REFRESH_MS);
     if (!this._clockTimer) this._clockTimer = setInterval(() => {
       if (this._tab === "schedules") this._updateScheduleNow();
+      void this._refreshSharedConfiguration();
     }, 30000);
   }
 
@@ -225,14 +264,32 @@ class ClimateControlCenter extends HTMLElement {
         || !Array.isArray(result.configuration?.rooms) || !Array.isArray(result.configuration?.systems)) {
         throw new Error("Invalid shared dashboard configuration");
       }
+      const overrides = result.control_overrides;
+      if (overrides !== undefined && (!overrides || typeof overrides !== "object" || Array.isArray(overrides)
+        || Object.values(overrides).some((value) => !value || typeof value.paused !== "boolean" || typeof value.manual !== "boolean"
+          || (value.timed_available !== undefined && typeof value.timed_available !== "boolean")
+          || (value.until != null && (typeof value.until !== "string" || !Number.isFinite(Date.parse(value.until))))))) {
+        throw new Error("Invalid equipment control indicators");
+      }
+      let indicatorsChanged = false;
+      if (this._sharedRevision === null || result.revision >= this._sharedRevision) {
+        indicatorsChanged = JSON.stringify(this._controlOverrides) !== JSON.stringify(overrides ?? null);
+        this._controlOverrides = overrides ?? null;
+      }
       if (result.configured && (this._sharedRevision === null || result.revision >= this._sharedRevision)
         && (result.revision !== this._sharedRevision
         || JSON.stringify(result.configuration) !== JSON.stringify(this._sharedConfiguration))) {
         this._useSharedConfiguration(result.configuration, result.revision);
+      } else if (indicatorsChanged && !this._schedule && !this._busy) {
+        this._render();
       }
     } catch (error) {
+      const hadIndicators = this._controlOverrides !== null;
+      this._controlOverrides = null;
       if (error?.code !== "unknown_command") {
         this._error = `Climate setup refresh failed: ${error?.message || String(error)}`;
+        this._render();
+      } else if (hadIndicators && !this._schedule && !this._busy) {
         this._render();
       }
     } finally {
@@ -333,7 +390,7 @@ class ClimateControlCenter extends HTMLElement {
     } catch (error) {
       this._areaPictures.set(picture, { error: error?.message || String(error), time: Date.now() });
     }
-    if (this.isConnected && this._tab === "home" && !this._schedule && !this._busy) this._render();
+    if (this.isConnected && ["home", "rooms"].includes(this._tab) && !this._schedule && !this._busy) this._render();
   }
 
   _temperature(value) {
@@ -580,9 +637,9 @@ class ClimateControlCenter extends HTMLElement {
     return markup;
   }
 
-  _entityButton(id, label) {
+  _entityButton(id, label, value = this._value(id)) {
     if (!id) return "";
-    return `<button class="entity" data-action="more" data-id="${ccEscape(id)}"><span>${ccEscape(label || this._name(id))}</span><b>${ccEscape(this._value(id))}</b></button>`;
+    return `<button class="entity" data-action="more" data-id="${ccEscape(id)}"><span>${ccEscape(label || this._name(id))}</span><b>${ccEscape(value)}</b></button>`;
   }
 
   _control(room, kind) {
@@ -597,11 +654,20 @@ class ClimateControlCenter extends HTMLElement {
     const helper = this._state(target);
     const validTarget = this._available(target) && Number.isFinite(Number(helper?.state));
     const active = this._value(boost) === "active";
+    const windowState = this._value(room.window);
+    const flags = this._controlOverrides?.[device];
+    const timedOverride = !isHeat && flags?.timed_available
+      && (flags.manual || this._value(room.override) === "on" || flags.until);
+    const untilLabel = flags?.until ? new Intl.DateTimeFormat(undefined, {
+      timeZone: this._hass?.config?.time_zone, weekday: "short", hour: "2-digit", minute: "2-digit",
+    }).format(new Date(flags.until)) : "Set time";
     return `<section class="device ${isHeat ? "heat" : "cool"}">
       <div class="device-top"><div><span class="eyebrow">${isHeat ? "RADIATOR" : "AIR CONDITIONING"}</span><div class="status"><i></i>${ccEscape(action)}</div></div><button class="icon-btn" data-action="more" data-id="${ccEscape(device)}" aria-label="Device details">↗</button></div>
       <div class="target"><div><span class="muted">Target</span><strong>${validTarget ? ccEscape(this._temperature(helper.state)) : "—"}</strong></div><div class="stepper"><button data-action="adjust" data-id="${ccEscape(target)}" data-delta="-1" aria-label="Decrease target" ${validTarget ? "" : "disabled"}>−</button><button data-action="adjust" data-id="${ccEscape(target)}" data-delta="1" aria-label="Increase target" ${validTarget ? "" : "disabled"}>+</button></div></div>
       <button class="boost ${active ? "active" : ""}" data-action="boost" data-id="${ccEscape(boost)}" ${this._available(boost) ? "" : "disabled"}>${active ? "■  End boost" : "↗  Start boost"}<span>${active ? "Running" : "Timer default"}</span></button>
-      ${isHeat ? this._entityButton(room.running, "Running state") : `${this._entityButton(room.override, "Manual override")}${this._entityButton(room.window, "Window")}`}
+      ${isHeat ? this._entityButton(room.running, "Running state") : this._entityButton(room.override, "Manual override")}
+      ${timedOverride ? `<button class="entity" data-action="override-end-open" data-id="${ccEscape(device)}"><span>Manual override stops at</span><b>${ccEscape(untilLabel)}</b></button>` : ""}
+      ${this._entityButton(room.window, "Window", windowState === "on" ? "Open" : windowState === "off" ? "Closed" : windowState)}
     </section>`;
   }
 
@@ -642,6 +708,46 @@ class ClimateControlCenter extends HTMLElement {
       target: pairs.reduce((sum, pair) => sum + pair.target, 0) / pairs.length,
       count: pairs.length,
     };
+  }
+
+  _homeControlStatus(room, kind) {
+    const flags = this._controlOverrides?.[room[kind]];
+    const boostId = room[kind === "radiator" ? "heat_boost" : "ac_boost"];
+    const boost = this._value(boostId);
+    const override = kind === "ac" && room.override ? this._value(room.override) : "off";
+    const reasons = [];
+    if (flags?.manual) reasons.push("Manual mode");
+    if (override === "on") reasons.push("Manual override");
+    if (boost === "active" || boost === "paused") reasons.push(boost === "active" ? "Boost active" : "Boost paused");
+    if (flags?.paused) reasons.push("Schedule paused");
+    if (reasons.length) return { mode: "manual", label: reasons.join(", ") };
+    if (!flags) return { mode: "unknown", label: "Control status unavailable; check the companion integration" };
+    if (!this._available(room[kind]) || boostId && boost !== "idle" || !["on", "off"].includes(override)
+      || !this._available(this._config[kind === "radiator" ? "heating_schedule" : "ac_schedule"])) {
+      return { mode: "unknown", label: "Control status unknown" };
+    }
+    return { mode: "scheduled", label: "Scheduled control" };
+  }
+
+  _homeEquipment(room, kind) {
+    if (!room[kind]) return "";
+    const status = this._roomDeviceStatus(room, kind);
+    const control = this._homeControlStatus(room, kind);
+    const label = `${kind === "radiator" ? "Radiator" : "Air conditioner"}: ${{ heat: "Heating", cool: "Cooling", idle: "Idle", off: "Off", unknown: "Unknown" }[status]} · ${control.label}`;
+    const shape = kind === "radiator"
+      ? `<rect x="11" y="15" width="42" height="34" rx="4"/><path d="M20 20v24m8-24v24m8-24v24m8-24v24M5 25h6m42 0h6M17 49v6m30-6v6"/>`
+      : `<rect x="6" y="13" width="52" height="27" rx="6"/><path d="M12 32h40m-36 8v7c0 5-4 5-4 9m20-16v16m16-16v7c0 5 4 5 4 9M46 21h5"/>`;
+    return `<span class="home-equipment home-equipment--${status}" role="img" aria-label="${label}" title="${label}"><span class="home-control-led home-control-led--${control.mode}" aria-hidden="true"></span><svg viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${shape}</svg></span>`;
+  }
+
+  _areaTile(room, index, list = false) {
+    const picture = this._areaPicture(room);
+    const heat = room.radiator ? `♨ ${ccRadiatorActivity(this._state(room.radiator), this._state(room.running), !!room.running)} ${this._temperature(this._value(room.heat_target))}` : "";
+    const ac = room.ac ? `❄ ${this._state(room.ac)?.attributes?.hvac_action || this._value(room.ac)} ${this._temperature(this._value(room.ac_target))}` : "";
+    const boosted = [room.heat_boost, room.ac_boost].some((id) => id && this._value(id) === "active");
+    const summary = list ? `<small class="room-summary">${ccEscape([heat, ac].filter(Boolean).join("  ·  "))}${boosted ? "  ·  Boost" : ""}</small>` : "";
+    const selected = index === this._room;
+    return `<button class="home-area ${list ? `room ${selected ? "selected " : ""}` : ""}${picture.url ? "has-picture" : ""}" data-action="${list ? "room" : "open-room"}" data-index="${index}" ${list ? `aria-pressed="${selected}"` : ""}><span class="home-area-heading"><span class="home-area-name"><b>${ccEscape(room.name)}</b><small>${room.radiator && room.ac ? "Radiator · AC" : room.radiator ? "Radiator" : room.ac ? "Air conditioning" : "No equipment"}</small>${picture.error ? `<small class="area-image-error" title="${ccEscape(picture.error)}">Image unavailable</small>` : ""}</span><strong>${ccEscape(this._roomTemperature(room))}</strong></span><span class="home-area-equipment">${this._homeEquipment(room, "radiator")}${this._homeEquipment(room, "ac")}</span>${summary}${picture.url ? `<img class="area-picture" src="${ccEscape(picture.url)}" alt="" aria-hidden="true">` : ""}</button>`;
   }
 
   _homeView() {
@@ -701,10 +807,7 @@ class ClimateControlCenter extends HTMLElement {
           <button class="home-stat home-stat-button" data-action="tab" data-tab="schedules"><span class="stat-icon schedule-icon">◷</span><span><span class="eyebrow">SHARED SCHEDULES</span><strong>Your weekly rhythm</strong><small>Heating ${ccEscape(this._value(this._config.heating_schedule))} · AC ${ccEscape(this._value(this._config.ac_schedule))} ↗</small></span></button>
         </div>
       </div><p class="flow-guide">Active flows move when motion is enabled · deeper colour means closer to the paired average target · grey means idle or missing data</p>
-      <div class="home-areas"><div class="section-title">Your areas <span>Tap an area to explore</span></div><div class="home-area-grid">${rooms.map((room, index) => {
-        const picture = this._areaPicture(room);
-        return `<button class="home-area ${picture.url ? "has-picture" : ""}" data-action="open-room" data-index="${index}"><span><b>${ccEscape(room.name)}</b><small>${room.radiator && room.ac ? "Radiator · AC" : room.radiator ? "Radiator" : room.ac ? "Air conditioning" : "No equipment"}</small>${picture.error ? `<small class="area-image-error" title="${ccEscape(picture.error)}">Image unavailable</small>` : ""}</span><strong>${ccEscape(this._roomTemperature(room))}</strong><span class="home-arrow">↗</span>${picture.url ? `<img class="area-picture" src="${ccEscape(picture.url)}" alt="" aria-hidden="true">` : ""}</button>`;
-      }).join("") || `<p>No areas configured.</p>`}</div></div>
+      <div class="home-areas"><div class="section-title">Your areas <span>Tap an area to explore</span></div><div class="home-area-grid">${rooms.map((room, index) => this._areaTile(room, index)).join("") || `<p>No areas configured.</p>`}</div></div>
     </div>`;
   }
 
@@ -712,12 +815,7 @@ class ClimateControlCenter extends HTMLElement {
     const rooms = this._config.rooms;
     const room = rooms[this._room];
     if (!room) return `<div class="empty">No areas configured.</div>`;
-    return `<div class="workspace"><aside><div class="section-title">Your areas <span>${rooms.length} areas</span></div><div class="room-list">${rooms.map((item, index) => {
-      const heat = item.radiator ? `♨ ${ccRadiatorActivity(this._state(item.radiator), this._state(item.running), !!item.running)} ${this._temperature(this._value(item.heat_target))}` : "";
-      const ac = item.ac ? `❄ ${this._state(item.ac)?.attributes?.hvac_action || this._value(item.ac)} ${this._temperature(this._value(item.ac_target))}` : "";
-      const boosted = [item.heat_boost, item.ac_boost].some((id) => id && this._value(id) === "active");
-      return `<button class="room ${index === this._room ? "selected" : ""}" data-action="room" data-index="${index}" aria-pressed="${index === this._room}"><span class="room-icon">${item.ac && item.radiator ? "◈" : item.ac ? "❄" : "♨"}</span><span class="room-label"><b>${ccEscape(item.name)}</b><small>${ccEscape([heat, ac].filter(Boolean).join("  ·  "))}${boosted ? "  ·  Boost" : ""}</small></span><span class="room-reading"><strong>${ccEscape(this._roomTemperature(item))}</strong><small>now</small></span></button>`;
-    }).join("")}</div></aside>
+    return `<div class="workspace"><aside><div class="section-title">Your areas <span>${rooms.length} areas</span></div><div class="room-list">${rooms.map((item, index) => this._areaTile(item, index, true)).join("")}</div></aside>
       <main><div class="section-top space-heading"><div><h2>${ccEscape(room.name)}</h2><p>Comfort, at a glance</p></div><div class="room-temp">${ccEscape(this._roomTemperature(room))}<small>AREA TEMPERATURE</small></div></div>
       <div class="device-grid">${this._control(room, "heat")}${this._control(room, "ac")}</div>
       <div class="space-insights"><section class="insight comfort-insight"><div class="insight-head"><div><span class="eyebrow">RECENT COMFORT</span><h3>Temperature & activity</h3></div><span class="caption">LAST 12 HOURS</span></div>${this._historyError ? `<p class="inline-error">History refresh failed: ${ccEscape(this._historyError)}</p>` : ""}${this._chart(room, { comfort: true })}<div class="activity-stack">${this._activity(room.radiator, "Radiator", room.running)}${this._activity(room.ac, "AC")}</div></section>
@@ -729,7 +827,8 @@ class ClimateControlCenter extends HTMLElement {
     const timeZone = this._hass?.config?.time_zone || Intl.DateTimeFormat().resolvedOptions().timeZone;
     const formatter = new Intl.DateTimeFormat("en-US", { timeZone, weekday: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
     const parts = Object.fromEntries(formatter.formatToParts(new Date(Date.now())).map((part) => [part.type, part.value]));
-    return { position: (Number(parts.hour) * 60 + Number(parts.minute)) / 1440 * 100, label: `Now · ${parts.weekday} ${parts.hour}:${parts.minute}` };
+    const day = CLIMATE_CENTER_DAYS.find((day) => day.slice(0, 3) === parts.weekday.toLowerCase());
+    return { day, position: (Number(parts.hour) * 60 + Number(parts.minute)) / 1440 * 100, label: `Now · ${parts.weekday} ${parts.hour}:${parts.minute}` };
   }
 
   _updateScheduleNow() {
@@ -739,11 +838,14 @@ class ClimateControlCenter extends HTMLElement {
     const now = this._scheduleNow();
     marker.style.left = `${now.position}%`;
     label.textContent = now.label;
+    this.shadowRoot.querySelectorAll(".week-day-name[data-weekday]").forEach((day) => {
+      day.setAttribute("aria-current", day.dataset.weekday === now.day ? "date" : "false");
+    });
   }
 
   _weekOverview(now = this._scheduleNow()) {
     return `<div class="week-head"><span>12 AM</span><span>6 AM</span><span>12 PM</span><span>6 PM</span><span>12 AM</span></div>
-      <div class="week-grid"><div class="week-now-area" aria-hidden="true"><span class="week-now-marker" style="left:${now.position}%"></span></div>${CLIMATE_CENTER_DAYS.map((day) => `<div class="week-day"><div class="week-day-name">${day.slice(0, 3)}</div><div class="week-lines">${[["heating", "Heat"], ["ac", "AC"]].map(([kind, label]) => {
+      <div class="week-grid"><div class="week-now-area" aria-hidden="true"><span class="week-now-marker" style="left:${now.position}%"></span></div>${CLIMATE_CENTER_DAYS.map((day) => `<div class="week-day"><div class="week-day-name" data-weekday="${day}" aria-current="${day === now.day ? "date" : "false"}">${day.slice(0, 3)}</div><div class="week-lines">${[["heating", "Heat"], ["ac", "AC"]].map(([kind, label]) => {
         const schedule = this._schedules[kind];
         if (!schedule) return `<div class="week-line"><span>${label}</span><div class="week-track week-unavailable">${this._scheduleLoading ? "Loading…" : "Unavailable"}</div></div>`;
         const blocks = schedule[day] || [];
@@ -756,6 +858,40 @@ class ClimateControlCenter extends HTMLElement {
       }).join("")}</div></div>`).join("")}</div>`;
   }
 
+  _scheduleTimeControl(day, index, field, value) {
+    const minutes = Number(value.slice(0, 2)) * 60 + Number(value.slice(3, 5));
+    const label = `${day} period ${index + 1} ${field === "from" ? "start" : "end"}`;
+    const max = field === "from" ? 1435 : 1440;
+    const sliderValue = Math.min(max, Math.round(minutes / 5) * 5);
+    const sliderTime = `${String(Math.floor(sliderValue / 60)).padStart(2, "0")}:${String(sliderValue % 60).padStart(2, "0")}`;
+    return `<div class="schedule-time"><label>${field === "from" ? "Start" : "End"}</label><button data-action="schedule-adjust" data-day="${day}" data-index="${index}" data-field="${field}" data-delta="-5" aria-label="${label} 5 minutes earlier">−</button><input type="range" min="0" max="${max}" step="5" value="${sliderValue}" data-schedule-slider data-day="${day}" data-index="${index}" data-field="${field}" aria-label="${label}" aria-valuetext="${sliderTime}"><button data-action="schedule-adjust" data-day="${day}" data-index="${index}" data-field="${field}" data-delta="5" aria-label="${label} 5 minutes later">+</button><input class="schedule-time-text" aria-label="${label} time" type="text" inputmode="numeric" placeholder="HH:MM" data-day="${day}" data-index="${index}" data-field="${field}" value="${ccEscape(value.slice(0, 5))}"></div>`;
+  }
+
+  _setScheduleMinutes(day, index, field, minutes) {
+    const max = field === "from" ? 1439 : 1440;
+    const value = Math.max(0, Math.min(max, minutes));
+    const time = `${String(Math.floor(value / 60)).padStart(2, "0")}:${String(value % 60).padStart(2, "0")}`;
+    this._schedule[day][index][field] = `${time}:00`;
+    return time;
+  }
+
+  _scheduleDaySummary(schedule, day) {
+    const blocks = schedule[day] || [];
+    return blocks.length ? blocks.map((block) => `${block.from.slice(0, 5)}–${block.to.slice(0, 5)}`).join(" · ") : "No active periods";
+  }
+
+  _updateScheduleDaySummary(day) {
+    const summary = this.shadowRoot.querySelector(`[data-action="schedule-day"][data-day="${day}"] small`);
+    if (summary) summary.textContent = this._scheduleDaySummary(this._schedule, day);
+  }
+
+  _scheduleDayView(schedule, day) {
+    const blocks = schedule[day] || [];
+    const expanded = this._scheduleDay === day;
+    const summary = this._scheduleDaySummary(schedule, day);
+    return `<section class="day"><div class="schedule-day-head"><button class="schedule-day-toggle" data-action="schedule-day" data-day="${day}" aria-expanded="${expanded}" aria-controls="schedule-day-${day}"><span><b>${ccEscape(day)}</b><small>${ccEscape(summary)}</small></span><span aria-hidden="true">${expanded ? "▴" : "▾"}</span></button></div>${expanded ? `<div id="schedule-day-${day}"><div class="schedule-day-actions"><button data-action="add-block" data-day="${day}" aria-label="Add ${day} time block">+</button></div><div class="blocks">${blocks.map((block, index) => `<div class="block"><div class="schedule-block-head"><b>Period ${index + 1}</b><button data-action="delete-block" data-day="${day}" data-index="${index}" aria-label="Remove ${day} period ${index + 1}">×</button></div>${this._scheduleTimeControl(day, index, "from", block.from)}${this._scheduleTimeControl(day, index, "to", block.to)}</div>`).join("") || `<small>No active periods</small>`}</div></div>` : `<div id="schedule-day-${day}" hidden></div>`}</section>`;
+  }
+
   _scheduleView() {
     const id = this._scheduleKind === "heating" ? this._config.heating_schedule : this._config.ac_schedule;
     const schedule = this._schedule;
@@ -763,8 +899,8 @@ class ClimateControlCenter extends HTMLElement {
     return `<div class="panel"><div class="section-top"><div><div class="eyebrow">WEEKLY ROUTINE</div><h2>Schedules</h2><p>Separate windows for heating and air conditioning.</p></div></div>
       <section class="week-card"><div class="insight-head"><div><span class="eyebrow">THE WEEK AHEAD</span><h3>Your weekly rhythm</h3></div><div class="graph-key"><span><i class="heat-line"></i>Heating</span><span><i class="ac-line"></i>Air conditioning</span><span><i class="week-now-key"></i><span class="week-now-time">${ccEscape(now.label)}</span></span></div></div><p class="insight-note">Shared schedule windows in Home Assistant’s time zone. Tap Edit to adjust.</p>${this._weekOverview(now)}${Object.entries(this._scheduleErrors).map(([kind, error]) => `<p class="inline-error">${kind === "heating" ? "Heating" : "AC"}: ${ccEscape(error)}</p>`).join("")}<button class="subtle-button" data-action="refresh-data">↻ Refresh schedules</button></section>
       <div class="edit-heading"><div><div class="eyebrow">MAKE A CHANGE</div><h3>Edit a schedule</h3></div><div class="segmented"><button data-action="schedule-kind" data-kind="heating" class="${this._scheduleKind === "heating" ? "selected" : ""}">♨ Heating</button><button data-action="schedule-kind" data-kind="ac" class="${this._scheduleKind === "ac" ? "selected" : ""}">❄ Air conditioning</button></div></div>
-      <div class="schedule-head"><div><b>${ccEscape(this._name(id))}</b><p>${ccEscape(this._value(id))} now · Times use Home Assistant's time zone</p></div>${schedule ? `<button class="primary" data-action="save-schedule" ${this._busy ? "disabled" : ""}>Save changes</button>` : `<button class="primary" data-action="load-schedule" ${this._loading ? "disabled" : ""}>${this._loading ? "Loading…" : "Edit schedule"}</button>`}</div>
-      ${schedule ? `<div class="days">${CLIMATE_CENTER_DAYS.map((day) => `<div class="day"><div><b>${ccEscape(day.slice(0, 3))}</b><button data-action="add-block" data-day="${day}" aria-label="Add ${day} time block">+</button></div><div class="blocks">${(schedule[day] || []).map((block, index) => `<div class="block"><input aria-label="${day} start" type="text" inputmode="numeric" placeholder="HH:MM" data-day="${day}" data-index="${index}" data-field="from" value="${ccEscape(block.from.slice(0, 5))}"><span>to</span><input aria-label="${day} end" type="text" inputmode="numeric" placeholder="HH:MM" data-day="${day}" data-index="${index}" data-field="to" value="${ccEscape(block.to.slice(0, 5))}"><button data-action="delete-block" data-day="${day}" data-index="${index}" aria-label="Remove time block">×</button></div>`).join("") || `<small>No active periods</small>`}</div></div>`).join("")}</div><p class="note">Use 24-hour times, e.g. 06:30 to 24:00. Changes apply only after saving. Existing block data is preserved.</p>` : `<p class="note">UI-managed schedules can be edited here; YAML schedules must be edited in YAML.</p>`}
+      <div class="schedule-head"><div><b>${ccEscape(this._name(id))}</b><p>${ccEscape(this._value(id))} now · Times use Home Assistant's time zone</p></div>${schedule ? `<div class="schedule-actions"><button class="schedule-secondary" data-action="cancel-schedule" ${this._busy ? "disabled" : ""}>Cancel changes</button><button class="primary" data-action="save-schedule" ${this._busy ? "disabled" : ""}>Save changes</button></div>` : `<button class="primary" data-action="load-schedule" ${this._loading ? "disabled" : ""}>${this._loading ? "Loading…" : "Edit schedule"}</button>`}</div>
+      ${schedule ? `<div class="days">${CLIMATE_CENTER_DAYS.map((day) => this._scheduleDayView(schedule, day)).join("")}</div><p class="note">Tap a day to edit it. Sliders use five-minute increments; the time field allows other values. Existing times are unchanged until edited. Times use the 24-hour clock; 24:00 is the end of the day. Changes apply only after saving. Existing block data is preserved.</p>` : `<p class="note">UI-managed schedules can be edited here; YAML schedules must be edited in YAML.</p>`}
       </div>`;
   }
 
@@ -803,7 +939,8 @@ class ClimateControlCenter extends HTMLElement {
       loading: true, draft: null, tab: "global", selected: 0, error: "", preview: null,
       searchQueries: {}, livePreview: false, previewGeneration: 0, previewRunning: false,
       previewPending: false, previewError: "", actionHistory: null, actionHistoryError: "",
-      actionHistoryLoading: false, actionHistoryRequest: 0,
+      actionHistoryLoading: false, actionHistoryRequest: 0, actionHistoryMode: "", actionHistoryStatus: "",
+      schedulePausesExpanded: false,
     };
     this._render();
     try {
@@ -827,7 +964,7 @@ class ClimateControlCenter extends HTMLElement {
   }
 
   _importSetup() {
-    const fields = ["name", "area_id", "radiator", "heat_target", "heat_boost", "running", "ac", "ac_target", "ac_boost", "sensor", "override", "window", "ac_system"];
+    const fields = ["name", "area_id", "radiator", "heat_target", "heat_boost", "running", "ac", "ac_target", "ac_boost", "sensor", "override", "window", "ac_system", ...CLIMATE_CENTER_AC_SETTINGS];
     const draft = { rooms: [], systems: [] };
     for (const key of ["occupancy", "heating_schedule", "ac_schedule", "boiler", "outdoor", "weather"]) {
       if (this._config[key]) draft[key] = this._config[key];
@@ -994,6 +1131,28 @@ class ClimateControlCenter extends HTMLElement {
 
   _setupInput(event) {
     const input = event.target;
+    if (input.dataset.overrideSlider && this._overrideEditor) {
+      this._overrideEditor[input.dataset.overrideSlider] = Number(input.value);
+      this._overrideEditor.error = "";
+      this._overrideEditor.invalid = false;
+      const value = this.shadowRoot.querySelector(`[data-override-value="${input.dataset.overrideSlider}"]`);
+      if (value) value.textContent = String(input.value).padStart(2, "0");
+      const time = this.shadowRoot.querySelector("[data-override-time]");
+      if (time) time.value = `${String(this._overrideEditor.hour).padStart(2, "0")}:${String(this._overrideEditor.minute).padStart(2, "0")}`;
+      const save = this.shadowRoot.querySelector('[data-action="override-end-save"]');
+      if (save) save.disabled = false;
+      this.shadowRoot.querySelector(".override-dialog [role=alert]")?.remove();
+      return;
+    }
+    if (input.dataset.scheduleSlider !== undefined && this._schedule) {
+      const { day, index, field } = input.dataset;
+      const time = this._setScheduleMinutes(day, Number(index), field, Number(input.value));
+      input.setAttribute("aria-valuetext", time);
+      const text = input.closest(".schedule-time")?.querySelector(".schedule-time-text");
+      if (text) text.value = time;
+      this._updateScheduleDaySummary(day);
+      return;
+    }
     if (input.dataset.pickerSearch !== undefined && this._setup?.draft) {
       const { pickerScope, pickerField, pickerIndex, pickerKind, pickerDomains } = input.dataset;
       const key = `${pickerScope}:${pickerField}:${pickerIndex}`;
@@ -1067,6 +1226,17 @@ class ClimateControlCenter extends HTMLElement {
     return `<div class="setup-field"><span>${ccEscape(label)}</span><details class="setup-picker"><summary aria-label="${ccEscape(label)}: ${ccEscape(display)}">${ccEscape(display)}</summary><div class="setup-picker-body"><input type="search" autocomplete="off" placeholder="Search name or ID" aria-label="Search ${ccEscape(label)}" data-picker-search data-picker-scope="${scope}" data-picker-field="${field}" data-picker-index="${index}" data-picker-kind="${kind}" data-picker-domains="${ccEscape(domains)}" value="${ccEscape(query)}"><small class="setup-picker-hint" aria-live="polite">${ccEscape(result.hint)}</small><select size="6" aria-label="${ccEscape(label)} choices" data-setup-scope="${scope}" data-field="${field}" data-index="${index}">${result.options}</select></div></details></div>`;
   }
 
+  _setupACSetting(label, field, index, room) {
+    const attributes = this._state(room.ac)?.attributes || {};
+    const modes = attributes[`${field}s`];
+    const choices = Array.isArray(modes) ? modes.filter((mode) => typeof mode === "string" && mode.trim()) : [];
+    const value = room[field];
+    const unavailable = value && !choices.includes(value)
+      ? `<option value="${ccEscape(value)}" selected>${ccEscape(value)} (unavailable)</option>` : "";
+    const current = typeof attributes[field] === "string" ? ` Current: ${attributes[field]}.` : "";
+    return `<label class="setup-field"><span>${ccEscape(label)}</span><select data-setup-scope="rooms" data-field="${field}" data-index="${index}" ${!room.ac ? "disabled" : ""}><option value="" ${value ? "" : "selected"}>Leave unchanged</option>${unavailable}${choices.map((mode) => `<option value="${ccEscape(mode)}" ${mode === value ? "selected" : ""}>${ccEscape(mode)}</option>`).join("")}</select><small>${ccEscape(choices.length ? `Options supplied by Home Assistant.${current}` : "No supported options reported by Home Assistant.")}</small></label>`;
+  }
+
   async _manualAction(id, operation, value = null) {
     try {
       const result = await this._hass.callWS({
@@ -1097,6 +1267,7 @@ class ClimateControlCenter extends HTMLElement {
       if (!result || !Object.hasOwn(result, "exclusion")) throw new Error("The integration did not confirm the schedule pause.");
       if (result.exclusion) setup.exclusions[id] = result.exclusion;
       else delete setup.exclusions[id];
+      if (live && this._controlOverrides?.[id]) this._controlOverrides[id].paused = !!result.exclusion;
       if (live) setup.controlStatus = result.control_status;
       setup.preview = null;
       setup.message = live ? "Scheduled control updated. The pause does not turn the device off." : "Simulation updated. No device was changed.";
@@ -1137,7 +1308,7 @@ class ClimateControlCenter extends HTMLElement {
           : result.manual_automations.length
           ? `Control stopped. Original automation states were not recorded; review these manually: ${result.manual_automations.join(", ")}.`
           : "Control stopped. Recorded automation states were restored; check the equipment."
-        : "Control status updated. Check the equipment and original automations.";
+        : "Control status updated. Check the equipment and any competing automations.";
     } catch (error) {
       await this._refreshFailedSetup(setup, error);
     } finally {
@@ -1145,6 +1316,58 @@ class ClimateControlCenter extends HTMLElement {
       this._render();
       if (setup.livePreview && this._setup === setup) this._queuePreview(0);
     }
+  }
+
+  async _openControlReview() {
+    const setup = this._setup;
+    const latest = await this._hass.callWS({ type: "climate_control_center/configuration" });
+    if (!latest?.control_status || !latest.handover || latest.revision !== setup.revision) {
+      throw new Error("Control status could not be refreshed. Close and reopen setup.");
+    }
+    setup.controlStatus = latest.control_status;
+    setup.handover = latest.handover;
+    this._setControlReview(setup, latest.control_status);
+    setup.error = "";
+    setup.message = "";
+    this._render();
+    this.shadowRoot.querySelector(".control-review")?.scrollIntoView?.({ block: "nearest" });
+  }
+
+  _setControlReview(setup, status) {
+    const targets = Object.entries(status.pending_targets || {}).map(([entity, pending]) => {
+      const state = this._state(pending.source || entity);
+      const raw = pending.source ? state?.attributes?.temperature : state?.state;
+      const value = raw === null || raw === undefined || raw === "" || ["unknown", "unavailable"].includes(state?.state)
+        ? NaN : Number(raw);
+      return { entity, pending: { ...pending }, reported: Number.isFinite(value) ? value : null };
+    });
+    setup.controlReview = { status: JSON.parse(JSON.stringify(status)), targets, choice: null };
+  }
+
+  _controlReviewView() {
+    const review = this._setup.controlReview;
+    const status = review.status;
+    const modes = Object.entries(status.pending_modes || {});
+    const blocked = !status.enabled || status.external_review_required || modes.length > 0;
+    const commands = (status.external_commands || []).map((command) =>
+      `<div>${ccEscape(command.service)} · ${ccEscape(command.targets)}</div>`).join("");
+    const targets = review.targets.map(({ entity, pending, reported }) => `<div class="control-review-item">
+      <b>${ccEscape(pending.source || entity)}</b><small>Target helper: ${ccEscape(entity)}</small>
+      <span>Requested: <strong>${ccEscape(pending.value)}</strong> · Reported: <strong>${reported === null ? "Unavailable" : ccEscape(reported)}</strong></span>
+      <div class="control-review-actions"><button class="setup-secondary" data-action="control-review-choice" data-id="${ccEscape(entity)}" data-kind="retry" ${blocked || reported === null || this._busy ? "disabled" : ""}>Retry requested target</button><button class="setup-secondary" data-action="control-review-choice" data-id="${ccEscape(entity)}" data-kind="reported" ${blocked || reported === null || this._busy ? "disabled" : ""}>Use reported target</button></div>
+    </div>`).join("");
+    const choice = review.choice;
+    const confirmation = choice ? `<div class="setup-warning"><b>Confirm target choice</b><p>${choice.resolution === "retry"
+      ? `Retry ${ccEscape(choice.pending.value)} on ${ccEscape(choice.pending.source || choice.entity)}. This sends a command and may cause equipment to operate.`
+      : `Use the reported target ${ccEscape(choice.reported)} for ${ccEscape(choice.pending.source || choice.entity)}. The configured helper will be updated if needed.`} Control may resume after verification.</p><div class="control-review-actions"><button class="setup-secondary" data-action="control-review-cancel">Cancel</button><button class="primary" data-action="control-review-resolve" ${this._busy ? "disabled" : ""}>Confirm choice</button></div></div>` : "";
+    return `<section class="control-review" aria-label="Review outside commands"><div class="setup-section-head"><h3>Review outside commands</h3><div class="control-review-actions"><button class="setup-secondary" data-action="control-review-refresh" ${this._busy ? "disabled" : ""}>Refresh review</button><button class="setup-secondary" data-action="control-review-close">Close review</button></div></div>
+      <p>Check that outside commands have finished and review the equipment, including manual modes retained from before a restart. Values below are a snapshot; refresh if they change. If a target is not confirmed, it remains held. Control may resume after confirmation.</p>
+      ${this._setup.error ? `<div class="setup-alert" role="alert">${ccEscape(this._setup.error)}</div>` : ""}
+      ${status.external_review_required ? `<div class="control-review-item"><b>Outside commands</b>${commands || "<span>No command details captured.</span>"}<span>Confirm only after all outside commands have finished.</span></div>` : ""}
+      ${modes.map(([entity, mode]) => `<div class="control-review-item"><b>${ccEscape(entity)}</b><span>Requested mode: ${ccEscape(mode.mode)} · Reported mode: ${ccEscape(this._value(entity))}</span></div>`).join("")}
+      ${status.external_review_required || modes.length ? `<button class="primary" data-action="control-review-confirm" ${this._busy ? "disabled" : ""}>Confirm reviewed commands</button>` : ""}
+      ${!status.enabled && targets ? "<p>Activate the controller before resolving targets.</p>" : (status.external_review_required || modes.length) && targets ? "<p>Review outside commands and modes before resolving targets.</p>" : ""}
+      ${targets || (!status.external_review_required && !modes.length ? "<p>No outside commands are awaiting review.</p>" : "")}${confirmation}</section>`;
   }
 
   async _saveAutomationSelection() {
@@ -1180,10 +1403,12 @@ class ClimateControlCenter extends HTMLElement {
       }
     } catch (refreshError) {
       setup.controlStatus = null;
+      setup.controlReview = null;
       throw new Error(`${error?.message || String(error)} Control status could not be refreshed: ${refreshError?.message || String(refreshError)}. Reopen setup.`);
     }
     setup.controlStatus = latest.control_status;
     setup.handover = latest.handover;
+    if (setup.controlReview) this._setControlReview(setup, latest.control_status);
     throw new Error(`${error?.message || String(error)}${latest.revision !== setup.revision ? " Setup may have changed; close and reopen setup." : ""}`);
   }
 
@@ -1228,6 +1453,12 @@ class ClimateControlCenter extends HTMLElement {
     if (action === "heating" || action === "heat") return "heat";
     if (action === "cooling" || action === "cool") return "cool";
     return ["off", "idle"].includes(action) ? action : "unknown";
+  }
+
+  _roomDeviceStatus(room, kind, states = this._hass?.states || {}) {
+    return kind === "radiator" && room.running
+      ? this._previewDeviceStatus({ state: ccRadiatorActivity(states[room[kind]], states[room.running], true) })
+      : this._previewDeviceStatus(states[room[kind]]);
   }
 
   _scheduleActiveAt(schedule, time, timeZone) {
@@ -1309,9 +1540,7 @@ class ClimateControlCenter extends HTMLElement {
           ? [["Device", id], ["Target", room.heat_target], ["Boost", room.heat_boost], ["Running state", room.running]]
           : [["Device", id], ["Target", room.ac_target], ["Boost", room.ac_boost], ["Multisplit mode", system?.mode_helper]];
         fields.push(["Temperature sensor", room.sensor], ["Window", room.window], ["Override", room.override]);
-        const status = key === "radiator" && room.running
-          ? this._previewDeviceStatus({ state: ccRadiatorActivity(inputs[id], inputs[room.running], true) })
-          : this._previewDeviceStatus(inputs[id]);
+        const status = this._roomDeviceStatus(room, key, inputs);
         return `<div class="preview-device preview-device--${status}"><strong>${ccEscape(room.name || "Area")} · ${label}</strong><span class="preview-device-summary"> · ${actions.length ? `${actions.length} proposed ${actions.length === 1 ? "command" : "commands"}` : "No immediate command proposed"}</span><div class="preview-inputs">${fields.map(([name, entity]) => this._previewInput(inputs, name, entity)).join("")}</div></div>`;
       }));
     if (draft.boiler) rooms.push(`<div class="preview-device preview-device--${this._previewDeviceStatus(inputs[draft.boiler])}"><strong>Boiler</strong><span class="preview-device-summary"> · ${preview.actions.some((action) => action.entity_id === draft.boiler) ? "Command proposed" : "No immediate command proposed"}</span><div class="preview-inputs">${this._previewInput(inputs, "Device", draft.boiler)}</div></div>`);
@@ -1325,7 +1554,12 @@ class ClimateControlCenter extends HTMLElement {
     if (!Array.isArray(entries)) {
       return `<h3>Controller action history · last 24 hours</h3><p>Action history unavailable. Update the companion integration.</p>`;
     }
-    const rows = entries.map((entry) => {
+    const mode = this._setup?.actionHistoryMode || "";
+    const status = this._setup?.actionHistoryStatus || "";
+    const rows = entries.filter((entry) => {
+      const displayedStatus = entry.mode === "state" && entry.status === "changed" ? "observed" : entry.status;
+      return (!mode || entry.mode === mode) && (!status || displayedStatus === status);
+    }).map((entry) => {
       const date = new Date(entry.at);
       const timestamp = Number.isFinite(date.getTime()) ? date.toLocaleString() : "Time unavailable";
       const kind = entry.mode === "simulation" ? "Simulated · Proposed"
@@ -1340,22 +1574,32 @@ class ClimateControlCenter extends HTMLElement {
         : `${ccEscape(entry.entity_id)} · ${ccEscape(entry.operation)}${entry.value == null ? "" : ` · ${ccEscape(entry.value)}`}`;
       return `<div class="action-history-row"><time>${ccEscape(timestamp)}</time><strong>${kind}</strong><span>${action}</span></div>`;
     }).join("");
-    return `<h3>Controller action history · last 24 hours</h3><p>State entries are reported changes, not proof of their cause. Controller decisions do not confirm equipment response. Simulated entries are preview proposals. Live entries are service attempts, not confirmation of equipment state. Outside observations are matching reports, not proof that a service completed.</p>${error}<div class="action-history" role="region" aria-label="Controller action history" tabindex="0">${rows || "<p>No actions recorded in the last 24 hours.</p>"}</div>`;
+    const empty = entries.length ? "No actions match the selected filters." : "No actions recorded in the last 24 hours.";
+    return `<h3>Controller action history · last 24 hours</h3><p>State entries are reported changes, not proof of their cause. Controller decisions do not confirm equipment response. Simulated entries are preview proposals. Live entries are service attempts, not confirmation of equipment state. Outside observations are matching reports, not proof that a service completed.</p>${error}<div class="action-history" role="region" aria-label="Controller action history" tabindex="0">${rows || `<p>${empty}</p>`}</div>`;
+  }
+
+  _actionHistoryControls() {
+    const setup = this._setup;
+    const options = (values, selected) => values.map(([value, label]) =>
+      `<option value="${value}" ${selected === value ? "selected" : ""}>${label}</option>`).join("");
+    const modes = [["", "All types"], ["state", "State"], ["live", "Live"], ["simulation", "Simulated"], ["external", "Outside"], ["control", "Controller"]];
+    const statuses = [["", "All outcomes"], ["observed", "Observed"], ["attempted", "Attempted"], ["failed", "Failed"], ["proposed", "Proposed"], ["requested", "Requested"], ["review", "Review"], ["decision", "Decision"]];
+    return `<div class="action-history-controls"><select aria-label="Filter history by type" data-history-filter="mode">${options(modes, setup.actionHistoryMode)}</select><select aria-label="Filter history by outcome" data-history-filter="status">${options(statuses, setup.actionHistoryStatus)}</select><button class="setup-secondary" data-action="setup-refresh-action-history" ${setup.actionHistoryLoading ? "disabled" : ""}>${setup.actionHistoryLoading ? "Loading…" : "Refresh history"}</button></div>`;
   }
 
   _setupView() {
     const setup = this._setup;
     const status = setup.controlStatus;
     const warning = status?.enabled && status?.external_review_required
-      ? `<b>Experimental controller paused</b> · An outside command requires review. Do not enable the original automations while this controller is active.`
+      ? `<b>Controller paused</b> · An outside command requires review. Do not run competing automations while this controller is active.`
       : status?.enabled
-      ? `<b>Experimental controller active</b> · Automatic actions can operate equipment. Do not enable the original automations while this controller is active. External manual commands may pause control.`
+      ? `<b>Controller active</b> · Automatic actions can operate equipment. Do not run competing automations while this controller is active. External manual commands may pause control.`
       : status?.starting
-        ? `<b>Handover in progress</b> · Do not enable the original automations. You can stop the pending handover from Control.`
+        ? `<b>Handover in progress</b> · Do not run competing automations. You can stop the pending handover from Control.`
       : status?.recovery_required
         ? `<b>Handover recovery pending</b> · Equipment control has not resumed. Check the original automations and equipment; recovery may retry automatically after startup.`
         : status
-          ? `<b>Simulation mode · Preview only</b> · Proposed controller actions do not operate equipment. Target, boost and schedule controls elsewhere on the card still change Home Assistant and may affect your equipment. Keep your existing automations enabled.`
+          ? `<b>Simulation mode · Preview only</b> · Proposed controller actions do not operate equipment. Target, boost and schedule controls elsewhere on the card still change Home Assistant and may affect your equipment. If you have existing equipment automations, keep them enabled.`
           : `<b>Controller status unavailable</b> · Do not change the original automations until you have checked their status and the integration.`;
     const controlIssues = status?.enabled && Array.isArray(status.issues) ? status.issues : [];
     const outsideCommands = Array.isArray(status?.external_commands) ? status.external_commands : [];
@@ -1371,21 +1615,25 @@ class ClimateControlCenter extends HTMLElement {
     const field = (label, key, domains) => this._setupSelect(label, "global", key, 0, draft[key], domains);
     let body;
     if (setup.tab === "global") {
-      body = `<div class="setup-card"><div class="setup-section-head"><div><h3>Shared entities</h3><p>Choose the schedules, occupancy and equipment used throughout your home.</p></div><button class="setup-secondary" data-action="setup-import">Copy dashboard setup</button></div><div class="setup-grid">
+      body = `<div class="setup-card"><div class="setup-section-head"><div><h3>Shared entities</h3><p>Choose the schedules, occupancy and equipment used throughout your home. New installation? Create the required helpers in Home Assistant and select them here. <a href="https://github.com/therealcarnivor/climate-control-center#creating-helpers" target="_blank" rel="noopener noreferrer">Helper setup guide</a></p><p>Copy dashboard setup is optional; it copies the card's current entities, not automations.</p></div><button class="setup-secondary" data-action="setup-import">Copy dashboard setup</button></div><div class="setup-grid">
         ${field("Occupancy", "occupancy", ["input_boolean"])}${field("Heating schedule", "heating_schedule", ["schedule"])}${field("AC schedule", "ac_schedule", ["schedule"])}${field("Boiler", "boiler", ["climate"])}${field("Outdoor temperature", "outdoor", ["sensor"])}${field("Weather fallback", "weather", ["weather"])}
       </div></div>`;
     } else if (setup.tab === "systems") {
-      body = `<div class="setup-section-head"><div><h3>Multisplit systems</h3><p>Group indoor units that share one outdoor unit.</p></div><button class="setup-secondary" data-action="setup-add-system">＋ Add system</button></div>${draft.systems.length ? draft.systems.map((system, index) => `<div class="setup-card"><div class="setup-section-head"><h3>${ccEscape(system.name || "New system")}</h3><button class="setup-remove" data-action="setup-remove-system" data-index="${index}">Remove</button></div><div class="setup-grid"><label class="setup-field"><span>System name</span><input data-setup-scope="systems" data-field="name" data-index="${index}" value="${ccEscape(system.name)}"></label>${this._setupSelect("Mode helper (optional)", "systems", "mode_helper", index, system.mode_helper, ["input_select"])}</div></div>`).join("") : `<div class="empty">No multisplit systems added yet.</div>`}`;
+      body = `<div class="setup-section-head"><div><h3>Multisplit systems</h3><p>Group indoor units that share one outdoor unit.</p></div><button class="setup-secondary" data-action="setup-add-system">＋ Add system</button></div>${draft.systems.length ? draft.systems.map((system, index) => `<div class="setup-card"><div class="setup-section-head"><h3>${ccEscape(system.name || "New system")}</h3><button class="setup-remove" data-action="setup-remove-system" data-index="${index}">Remove</button></div><div class="setup-grid"><label class="setup-field"><span>System name</span><input data-setup-scope="systems" data-field="name" data-index="${index}" value="${ccEscape(system.name)}"></label>${this._setupSelect("Mode helper (required for AC control)", "systems", "mode_helper", index, system.mode_helper, ["input_select"])}</div></div>`).join("") : `<div class="empty">No multisplit systems added yet.</div>`}`;
     } else if (setup.tab === "rooms") {
       const room = draft.rooms[setup.selected];
       const index = setup.selected;
       const select = (label, key, domains) => this._setupSelect(label, "rooms", key, index, room[key], domains);
-      body = `<div class="setup-section-head"><div><h3>Areas and equipment</h3><p>Add an area, then choose its connected entities.</p></div><button class="setup-secondary" data-action="setup-add-room">＋ Add area</button></div><div class="setup-areas"><div class="setup-area-list">${draft.rooms.map((item, i) => `<button class="${i === index ? "selected" : ""}" data-action="setup-room" data-index="${i}">${ccEscape(item.name || "New area")}</button>`).join("")}</div>${room ? `<div class="setup-card"><div class="setup-section-head"><h3>${ccEscape(room.name || "New area")}</h3><button class="setup-remove" data-action="setup-remove-room" data-index="${index}">Remove area</button></div><div class="setup-grid">
+      body = `<div class="setup-section-head"><div><h3>Areas and equipment</h3><p>Add an area, then choose its connected entities.</p></div><button class="setup-secondary" data-action="setup-add-room">＋ Add area</button></div><div class="setup-areas"><div class="setup-area-list">${draft.rooms.map((item, i) => `<button class="${i === index ? "selected" : ""}" data-action="setup-room" data-index="${i}">${ccEscape(item.name || "New area")}</button>`).join("")}</div>${room ? `<div class="setup-card"><div class="setup-section-head"><h3>${ccEscape(room.name || "New area")}</h3><button class="setup-remove" data-action="setup-remove-room" data-index="${index}">Remove area</button></div><section aria-label="General Area details"><h3>General Area details</h3><div class="setup-grid">
         <label class="setup-field"><span>Area name</span><input data-setup-scope="rooms" data-field="name" data-index="${index}" value="${ccEscape(room.name)}"></label>${this._setupPicker("Home Assistant area (optional)", "rooms", "area_id", index, room.area_id, "area")}
+        ${select("Room temperature", "sensor", ["sensor"])}${select("Window sensor", "window", ["binary_sensor"])}
+        </div></section><section aria-label="Radiator"><h3>Radiator</h3><div class="setup-grid">
         ${select("Radiator", "radiator", ["climate"])}${select("Radiator target", "heat_target", ["input_number", "number"])}${select("Radiator boost", "heat_boost", ["timer"])}${select("Radiator running state", "running", ["sensor"])}
-        ${select("Air conditioner", "ac", ["climate"])}${select("AC target", "ac_target", ["input_number", "number"])}${select("AC boost", "ac_boost", ["timer"])}${select("Room temperature", "sensor", ["sensor"])}${select("AC manual override", "override", ["input_boolean"])}${select("Window sensor", "window", ["binary_sensor"])}
+        </div></section><section aria-label="AC"><h3>AC</h3><div class="setup-grid">
+        ${select("Air conditioner", "ac", ["climate"])}${select("AC target", "ac_target", ["input_number", "number"])}${select("AC boost", "ac_boost", ["timer"])}${select("AC manual override", "override", ["input_boolean"])}
         ${this._setupPicker("Multisplit system", "rooms", "ac_system", index, room.ac_system, "system")}
-      </div></div>` : `<div class="empty">Add an area to configure its equipment.</div>`}</div>`;
+        ${this._setupACSetting("Fan mode", "fan_mode", index, room)}${this._setupACSetting("Swing mode", "swing_mode", index, room)}${this._setupACSetting("Horizontal swing mode", "swing_horizontal_mode", index, room)}
+      </div><p>Fan and swing settings apply only when the controller starts an AC unit from off. Outside fan/swing changes are accepted until the next start. Commands to the same unit are spaced one second apart.</p></section></div>` : `<div class="empty">Add an area to configure its equipment.</div>`}</div>`;
     } else if (setup.tab === "control") {
       const automations = setup.automations || [];
       const candidates = automations.filter((item) => item.candidate);
@@ -1408,7 +1656,7 @@ class ClimateControlCenter extends HTMLElement {
           : status && setup.handover
             ? `<p>Review possible competing automations below. New matches are suggestions, not proof, and start unchecked. Select each automation that controls this equipment, including any under Other automations. Discovery can miss templates and differently configured automations.</p>${!setup.automationSelection ? `<div class="setup-alert" role="alert">Update the companion integration to save automation choices.</div>` : ""}${candidates.length ? `<div class="setup-grid">${candidates.map((item) => choice(item)).join("")}</div>` : `<p>No likely legacy automations found. Check for other controllers before continuing.</p>`}${others.length ? `<details><summary>Other automations (${others.length})</summary><div class="setup-grid">${others.map((item) => choice(item)).join("")}</div></details>` : ""}${missing.length ? `<div class="setup-alert" role="alert">Previously selected automations are missing. Restore or deselect them before handover.</div><div class="setup-grid">${missing.map((id) => choice({ entity_id: id, name: id, state: "missing" })).join("")}</div>` : ""}<p>Save your choices to keep them across devices and restarts. Confirmed automations will be disabled and their active runs stopped. Wait for outside commands to finish; simulated pauses will be cleared.</p><button class="setup-secondary" data-action="control-save-selection" ${this._busy || !setup.automationSelection || !this._automationSelectionDirty() ? "disabled" : ""}>Save automation choices</button>${status.external_review_required ? `<button class="setup-secondary" data-action="control-review" ${this._busy ? "disabled" : ""}>Review outside command</button>` : ""}<button class="primary" data-action="control-takeover" ${this._busy || this._setupDirty() || !setup.automationSelection || this._automationSelectionDirty() || missing.length ? "disabled" : ""}>Review and take control</button>`
             : `<p>Controller status is unavailable. Reopen setup after updating the integration.</p>`;
-      body = `<div class="setup-card"><div class="setup-section-head"><div><h3>Control handover</h3><p>Only confirmed automations are disabled; stopping restores their states when recorded.</p></div></div>${controls}${status?.recovery_holds?.length ? `<p>Interrupted recovery requires rollback and equipment review: ${status.recovery_holds.map(ccEscape).join(", ")}.</p>` : ""}</div>`;
+      body = `<div class="setup-card"><div class="setup-section-head"><div><h3>Equipment control</h3><p>Only confirmed automations are disabled; stopping restores their states when recorded. If no other automation controls your equipment, leave the selection empty.</p></div></div>${controls}${setup.controlReview ? this._controlReviewView() : ""}${status?.recovery_holds?.length ? `<p>Interrupted recovery requires rollback and equipment review: ${status.recovery_holds.map(ccEscape).join(", ")}.</p>` : ""}</div>`;
     } else {
       const preview = setup.preview;
       const devices = draft.rooms.flatMap((room) => [["radiator", "Radiator"], ["ac", "Air conditioner"]]
@@ -1416,18 +1664,27 @@ class ClimateControlCenter extends HTMLElement {
       const orphans = Object.keys(setup.exclusions).filter((id) => !devices.some((device) => device.id === id));
       const live = status?.enabled === true;
       const canChange = live || (status && !status.recovery_required && !status.starting);
-      body = `<div class="setup-card"><div class="setup-section-head"><div><h3>Control preview</h3><p>Preview requests do not operate devices or start takeover. ${live ? "The active controller can still operate equipment." : "Keep existing automations enabled during simulation."}</p></div><button class="setup-secondary" data-action="setup-preview" ${this._busy || this._setupDirty() || setup.previewRunning ? "disabled" : ""}>${setup.previewRunning ? "Updating…" : "Run preview"}</button></div><div class="preview-toolbar"><button class="setup-secondary" data-action="setup-live-preview" aria-pressed="${setup.livePreview}">${setup.livePreview ? "Disable live preview" : "Enable live preview"}</button><span>${setup.livePreview ? this._setupDirty() ? "Paused: save setup to resume." : "Live preview on · updates on input changes and every 30 seconds" : "Live preview off"}</span></div>${setup.previewError ? `<div class="setup-alert" role="alert">Preview failed: ${ccEscape(setup.previewError)}${preview ? " · Last successful snapshot is stale." : ""}</div>` : ""}${preview ? `<div class="setup-preview"><p>${setup.previewStale || this._setupDirty() ? "<b>Stale snapshot</b> · " : ""}${preview.captured_at ? `Captured ${ccEscape(new Date(preview.captured_at).toLocaleString())}` : "Capture time unavailable"}</p><h3>${preview.actions.length} proposed ${preview.actions.length === 1 ? "action" : "actions"}</h3>${preview.actions.map((action) => `<div>${ccEscape(action.entity_id)} · ${ccEscape(action.operation)}${action.value == null ? "" : ` · ${ccEscape(action.value)}`}</div>`).join("") || "<p>No immediate actions proposed. Check inputs and warnings below.</p>"}${preview.issues.length ? `<h3>Needs attention</h3>${preview.issues.map((issue) => `<div>${ccEscape(issue)}</div>`).join("")}` : ""}${(preview.limitations || []).map((issue) => `<p>${ccEscape(issue)}</p>`).join("")}${this._previewContext(preview, draft)}</div>` : `<div class="empty">Run a preview to inspect the current configuration.</div>`}</div><div class="setup-card"><div class="setup-section-head"><h3>Recent history</h3><button class="setup-secondary" data-action="setup-refresh-action-history" ${setup.actionHistoryLoading ? "disabled" : ""}>${setup.actionHistoryLoading ? "Loading…" : "Refresh history"}</button></div>${setup.actionHistoryError ? `<div class="setup-alert" role="alert">History refresh failed: ${ccEscape(setup.actionHistoryError)}${setup.actionHistory ? " · Showing last successful history." : ""}</div>` : ""}${setup.actionHistory ? this._previewActionHistory(setup.actionHistory) : `<p>${setup.actionHistoryLoading ? "Loading history…" : "History unavailable."}</p>`}</div><div class="setup-card"><div class="setup-section-head"><div><h3>${live ? "Schedule pauses" : "Simulated schedule pauses"}</h3><p>${live ? "Pause scheduled control without turning the device off. Boosts still work; control resumes at the next verified schedule period." : "Test exclusions in the preview only; these buttons do not change devices or automations."}</p></div>${!live && canChange && Object.keys(setup.exclusions).length ? `<button class="setup-secondary" data-action="setup-clear-exclusions" ${this._busy || this._setupDirty() ? "disabled" : ""}>Clear simulations</button>` : ""}</div>${[...devices, ...orphans.map((id) => ({ id, name: `${id} · no longer configured` }))].map((device) => {
+      body = `<div class="setup-card"><div class="setup-section-head"><div><h3>Control preview</h3><p>Preview requests do not operate devices or start takeover. ${live ? "The active controller can still operate equipment." : "Keep existing automations enabled during simulation."}</p></div><button class="setup-secondary" data-action="setup-preview" ${this._busy || this._setupDirty() || setup.previewRunning ? "disabled" : ""}>${setup.previewRunning ? "Updating…" : "Run preview"}</button></div><div class="preview-toolbar"><button class="setup-secondary" data-action="setup-live-preview" aria-pressed="${setup.livePreview}">${setup.livePreview ? "Disable live preview" : "Enable live preview"}</button><span>${setup.livePreview ? this._setupDirty() ? "Paused: save setup to resume." : "Live preview on · updates on input changes and every 30 seconds" : "Live preview off"}</span></div>${setup.previewError ? `<div class="setup-alert" role="alert">Preview failed: ${ccEscape(setup.previewError)}${preview ? " · Last successful snapshot is stale." : ""}</div>` : ""}${preview ? `<div class="setup-preview"><p>${setup.previewStale || this._setupDirty() ? "<b>Stale snapshot</b> · " : ""}${preview.captured_at ? `Captured ${ccEscape(new Date(preview.captured_at).toLocaleString())}` : "Capture time unavailable"}</p><h3>${preview.actions.length} proposed ${preview.actions.length === 1 ? "action" : "actions"}</h3>${preview.actions.map((action) => `<div>${ccEscape(action.entity_id)} · ${ccEscape(action.operation)}${action.value == null ? "" : ` · ${ccEscape(action.value)}`}</div>`).join("") || "<p>No immediate actions proposed. Check inputs and warnings below.</p>"}${preview.issues.length ? `<h3>Needs attention</h3>${preview.issues.map((issue) => `<div>${ccEscape(issue)}</div>`).join("")}` : ""}${(preview.limitations || []).map((issue) => `<p>${ccEscape(issue)}</p>`).join("")}${this._previewContext(preview, draft)}</div>` : `<div class="empty">Run a preview to inspect the current configuration.</div>`}</div><div class="setup-card"><div class="setup-section-head action-history-head"><h3>Recent history</h3>${this._actionHistoryControls()}</div>${setup.actionHistoryError ? `<div class="setup-alert" role="alert">History refresh failed: ${ccEscape(setup.actionHistoryError)}${setup.actionHistory ? " · Showing last successful history." : ""}</div>` : ""}${setup.actionHistory ? this._previewActionHistory(setup.actionHistory) : `<p>${setup.actionHistoryLoading ? "Loading history…" : "History unavailable."}</p>`}</div>
+      <div class="setup-card"><h3 class="setup-pauses-heading"><button class="setup-pauses-toggle" data-action="setup-toggle-pauses" aria-expanded="${setup.schedulePausesExpanded}" aria-controls="setup-schedule-pauses">${live ? "Schedule pauses" : "Simulated schedule pauses"}<span aria-hidden="true">${setup.schedulePausesExpanded ? "▴" : "▾"}</span></button></h3><div id="setup-schedule-pauses" ${setup.schedulePausesExpanded ? "" : "hidden"}><div class="setup-section-head"><p>${live ? "Pause scheduled control without turning the device off. Boosts still work; control resumes at the next verified schedule period." : "Test exclusions in the preview only; these buttons do not change devices or automations."}</p>${!live && canChange && Object.keys(setup.exclusions).length ? `<button class="setup-secondary" data-action="setup-clear-exclusions" ${this._busy || this._setupDirty() ? "disabled" : ""}>Clear simulations</button>` : ""}</div>${[...devices, ...orphans.map((id) => ({ id, name: `${id} · no longer configured` }))].map((device) => {
         const record = setup.exclusions[device.id];
         const label = record ? record.resume_at ? `${live ? "Paused" : "Simulated"} until ${new Date(record.resume_at).toLocaleString()}` : `${live ? "Paused" : "Simulated"} · requires review` : live ? "Scheduled control enabled" : "Included in preview";
         return `<div class="setup-pause"><div><b>${ccEscape(device.name)}</b><small>${ccEscape(label)}</small></div><button class="setup-secondary" data-action="setup-exclusion" data-id="${ccEscape(device.id)}" ${this._busy || this._setupDirty() || !canChange ? "disabled" : ""}>${live ? record ? "Resume schedule" : "Pause schedule" : record ? "Clear simulation" : "Simulate pause"}</button></div>`;
-      }).join("") || `<p>No configured devices yet.</p>`}</div>`;
+      }).join("") || `<p>No configured devices yet.</p>`}</div></div>`;
     }
     return `<section class="setup-overlay" role="dialog" aria-modal="true" aria-label="Climate setup">${heading}<div class="setup-tabs">${[["global", "Shared"], ["systems", "Multisplits"], ["rooms", "Areas"], ["preview", "Preview"], ["control", "Control"]].map(([key, label]) => `<button data-action="setup-tab" data-tab="${key}" class="${setup.tab === key ? "selected" : ""}" ${setup.tab === key ? 'aria-current="page"' : ""}>${label}</button>`).join("")}</div>${setup.error ? `<div class="setup-alert" role="alert">${ccEscape(setup.error)}</div>` : ""}${setup.message ? `<div class="setup-message">${ccEscape(setup.message)}</div>` : ""}<div class="setup-body">${body}</div><div class="setup-footer"><span>${this._setupDirty() ? "Unsaved changes" : setup.revision ? "Setup saved" : "No setup saved yet"}</span><button class="primary" data-action="setup-save" ${this._busy || !this._setupDirty() ? "disabled" : ""}>Save setup</button></div></section>`;
   }
 
+  _overrideDialog() {
+    const editor = this._overrideEditor;
+    if (!editor) return "";
+    const time = `${String(editor.hour).padStart(2, "0")}:${String(editor.minute).padStart(2, "0")}`;
+    return `<div class="schedule-confirm-overlay"><section class="schedule-confirm override-dialog" role="dialog" aria-modal="true" aria-labelledby="override-end-title"><h3 id="override-end-title">Manual override stops at</h3><p>The next occurrence of this time, in Home Assistant's time zone. Scheduled control resumes then.</p><label>Time <input type="time" step="300" value="${time}" data-override-time aria-label="Override end time"></label><label>Hours <b data-override-value="hour">${String(editor.hour).padStart(2, "0")}</b><input type="range" min="0" max="23" step="1" value="${editor.hour}" data-override-slider="hour" aria-label="Hours"></label><label>Minutes <b data-override-value="minute">${String(editor.minute).padStart(2, "0")}</b><input type="range" min="0" max="55" step="5" value="${editor.minute}" data-override-slider="minute" aria-label="Minutes"></label>${editor.error ? `<p role="alert">${ccEscape(editor.error)}</p>` : ""}<div class="schedule-actions">${editor.until ? `<button class="schedule-secondary" data-action="override-end-remove">Remove time</button>` : ""}<button class="schedule-secondary" data-action="override-end-close">Cancel</button><button class="primary" data-action="override-end-save" ${editor.invalid ? "disabled" : ""}>Save</button></div></section></div>`;
+  }
+
   _render() {
     if (!this._config || !this._hass) return;
-    const markup = `<style>${ClimateControlCenter.styles}</style><ha-card><div class="shell">${this._header()}<nav>${[["home", "Home"], ["rooms", "Areas"], ["schedules", "Schedules"], ["history", "History"]].map(([key, label]) => `<button data-action="tab" data-tab="${key}" class="${this._tab === key ? "active" : ""}" ${this._tab === key ? 'aria-current="page"' : ""}>${label}</button>`).join("")}</nav>${this._error ? `<div class="error" role="alert">${ccEscape(this._error)} <button data-action="dismiss" aria-label="Dismiss error">×</button></div>` : ""}<div class="content">${this._tab === "home" ? this._homeView() : this._tab === "rooms" ? this._roomsView() : this._tab === "schedules" ? this._scheduleView() : this._historyView()}</div>${this._setup ? this._setupView() : ""}</div></ha-card>`;
+    const scheduleExit = this._scheduleExit ? `<div class="schedule-confirm-overlay"><section class="schedule-confirm" role="dialog" aria-modal="true" aria-labelledby="schedule-confirm-title" aria-describedby="schedule-confirm-text"><h3 id="schedule-confirm-title">Unsaved schedule changes</h3><p id="schedule-confirm-text">Discard your changes and leave the editor?</p><div class="schedule-actions"><button class="schedule-secondary" data-action="schedule-keep-editing">Keep editing</button><button class="primary" data-action="schedule-discard-leave">Discard changes</button></div></section></div>` : "";
+    const markup = `<style>${ClimateControlCenter.styles}</style><ha-card><div class="shell">${this._header()}<nav>${[["home", "Home"], ["rooms", "Areas"], ["schedules", "Schedules"], ["history", "History"]].map(([key, label]) => `<button data-action="tab" data-tab="${key}" class="${this._tab === key ? "active" : ""}" ${this._tab === key ? 'aria-current="page"' : ""}>${label}</button>`).join("")}</nav>${this._error ? `<div class="error" role="alert">${ccEscape(this._error)} <button data-action="dismiss" aria-label="Dismiss error">×</button></div>` : ""}<div class="content">${this._tab === "home" ? this._homeView() : this._tab === "rooms" ? this._roomsView() : this._tab === "schedules" ? this._scheduleView() : this._historyView()}</div>${this._setup ? this._setupView() : ""}${scheduleExit}${this._overrideDialog()}</div></ha-card>`;
     if (this.shadowRoot.childNodes?.length === 2) {
       const template = document.createElement("template");
       template.innerHTML = markup;
@@ -1442,15 +1699,83 @@ class ClimateControlCenter extends HTMLElement {
     });
   }
 
+  _clearScheduleDraft() {
+    this._schedule = null;
+    this._scheduleDay = null;
+    this._scheduleSnapshot = null;
+    this._scheduleExit = null;
+    this._error = "";
+  }
+
+  async _leaveSchedule(destination) {
+    if (this._schedule && JSON.stringify(this._schedule) !== this._scheduleSnapshot) {
+      this._scheduleExit = destination;
+      this._render();
+      this.shadowRoot.querySelector('[data-action="schedule-keep-editing"]')?.focus();
+      return;
+    }
+    await this._continueScheduleExit(destination);
+  }
+
+  async _continueScheduleExit(destination) {
+    this._clearScheduleDraft();
+    if (destination.action === "setup-open") {
+      await this._openSetup();
+    } else {
+      if (destination.action === "tab") this._tab = destination.tab;
+      else this._scheduleKind = destination.kind;
+      this._render();
+    }
+  }
+
   async _click(event) {
     const button = event.target.closest("button[data-action]");
     if (!button || button.disabled || this._busy) return;
-    const { action, id, index, kind, day, tab, delta } = button.dataset;
+    const { action, id, index, kind, day, tab, delta, field } = button.dataset;
     try {
-      if (action === "setup-open") {
-        if (this._schedule && !confirm("Discard unsaved schedule changes?")) return;
-        this._schedule = null;
-        await this._openSetup();
+      if (this._overrideEditor && !["override-end-save", "override-end-remove", "override-end-close"].includes(action)) return;
+      if (this._scheduleExit && !["schedule-keep-editing", "schedule-discard-leave"].includes(action)) return;
+      if (action === "override-end-open") {
+        const until = this._controlOverrides?.[id]?.until;
+        const instant = until ? new Date(until) : new Date(Math.ceil(Date.now() / 300000) * 300000);
+        const parts = Object.fromEntries(new Intl.DateTimeFormat("en-GB", {
+          timeZone: this._hass?.config?.time_zone, hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+        }).formatToParts(instant).map((part) => [part.type, part.value]));
+        this._overrideEditor = { id, until, hour: Number(parts.hour), minute: Number(parts.minute), error: "" };
+        this._render();
+        this.shadowRoot.querySelector('[data-override-slider="hour"]')?.focus();
+      } else if (action === "override-end-close") {
+        this._overrideEditor = null;
+        this._render();
+        this.shadowRoot.querySelector('[data-action="override-end-open"]')?.focus();
+      } else if (action === "override-end-save" || action === "override-end-remove") {
+        const editor = this._overrideEditor;
+        if (!editor) return;
+        const time = action === "override-end-remove" ? null : `${String(editor.hour).padStart(2, "0")}:${String(editor.minute).padStart(2, "0")}`;
+        this._busy = true;
+        try {
+          const result = await this._hass.callWS({ type: "climate_control_center/manual_override_end", entity_id: editor.id, time });
+          if (!result || !(result.until === null || typeof result.until === "string")) throw new Error("Invalid controller response");
+          if (this._controlOverrides?.[editor.id]) {
+            this._controlOverrides[editor.id].until = result.until;
+            this._controlOverrides[editor.id].manual = true;
+          }
+          this._overrideEditor = null;
+          this._render();
+        } catch (error) {
+          editor.error = error?.message || String(error);
+        } finally {
+          this._busy = false;
+          this._render();
+        }
+      } else if (action === "schedule-keep-editing") {
+        this._scheduleExit = null;
+        this._render();
+        this.shadowRoot.querySelector('[data-action="cancel-schedule"]')?.focus();
+      } else if (action === "schedule-discard-leave") {
+        await this._continueScheduleExit(this._scheduleExit);
+      } else if (action === "setup-open") {
+        await this._leaveSchedule({ action });
       } else if (action === "setup-close") {
         if ((this._setupDirty() || this._automationSelectionDirty()) && !confirm("Discard unsaved setup or automation choice changes?")) return;
         this._stopLivePreview();
@@ -1504,6 +1829,9 @@ class ClimateControlCenter extends HTMLElement {
         await this._refreshActionHistory();
       } else if (action === "setup-live-preview") {
         this._toggleLivePreview();
+      } else if (action === "setup-toggle-pauses") {
+        this._setup.schedulePausesExpanded = !this._setup.schedulePausesExpanded;
+        this._render();
       } else if (action === "setup-exclusion") {
         await this._toggleSetupExclusion(id);
       } else if (action === "setup-clear-exclusions") {
@@ -1530,16 +1858,45 @@ class ClimateControlCenter extends HTMLElement {
         if (!confirm("Resume equipment control? Confirm you have checked the equipment and original automations, and that all outside commands have finished. The controller may act immediately.")) return;
         await this._controlRequest("resume");
       } else if (action === "control-review") {
-        if (!confirm("Confirm that all outside commands have finished and you have checked the equipment, including any manual modes retained from before a restart. Direct climate targets will be copied to their configured helpers. Automatic control may resume.")) return;
-        await this._controlRequest("review_command");
+        await this._openControlReview();
+      } else if (action === "control-review-refresh") {
+        await this._openControlReview();
+      } else if (action === "control-review-close") {
+        this._setup.controlReview = null;
+        this._render();
+      } else if (action === "control-review-confirm") {
+        const status = this._setup.controlReview?.status;
+        if (!status) throw new Error("Refresh the review before confirming.");
+        await this._controlRequest("review_command", status.external_review_required
+          ? { review_kind: "external", expected_commands: status.external_commands || [] }
+          : { review_kind: "modes", expected_modes: status.pending_modes || {} });
+        await this._openControlReview();
+      } else if (action === "control-review-choice") {
+        const review = this._setup.controlReview;
+        const target = review?.targets.find((item) => item.entity === id);
+        if (!target || target.reported === null || !["retry", "reported"].includes(kind)) {
+          throw new Error("Target review is out of date. Refresh the review.");
+        }
+        this._setup.error = "";
+        review.choice = { ...target, resolution: kind };
+        this._render();
+      } else if (action === "control-review-cancel") {
+        this._setup.controlReview.choice = null;
+        this._render();
+      } else if (action === "control-review-resolve") {
+        const choice = this._setup.controlReview?.choice;
+        if (!choice) throw new Error("Choose a target resolution first.");
+        await this._controlRequest("resolve_target", {
+          entity_id: choice.entity, expected: choice.pending,
+          reported: choice.reported, resolution: choice.resolution,
+        });
+        await this._openControlReview();
       } else if (action === "more") {
         this.dispatchEvent(new CustomEvent("hass-more-info", { detail: { entityId: id }, bubbles: true, composed: true }));
       } else if (action === "tab") {
         if (this._loading) return;
-        if (this._schedule && tab !== "schedules" && !confirm("Discard unsaved schedule changes?")) return;
-        this._schedule = null;
-        this._tab = tab;
-        this._render();
+        if (tab === this._tab) return;
+        await this._leaveSchedule({ action, tab });
       } else if (action === "room" || action === "open-room") {
         this._room = Number(index);
         if (action === "open-room") this._tab = "rooms";
@@ -1561,16 +1918,25 @@ class ClimateControlCenter extends HTMLElement {
         await this._manualAction(id, this._value(id) === "active" ? "cancel" : "start");
       } else if (action === "schedule-kind") {
         if (this._loading) return;
-        if (this._schedule && !confirm("Discard unsaved schedule changes?")) return;
-        this._schedule = null;
-        this._scheduleKind = kind;
+        if (kind === this._scheduleKind) return;
+        await this._leaveSchedule({ action, kind });
+      } else if (action === "cancel-schedule") {
+        this._clearScheduleDraft();
         this._render();
       } else if (action === "load-schedule") {
         await this._loadSchedule();
       } else if (action === "save-schedule") {
         await this._saveSchedule();
+      } else if (action === "schedule-day") {
+        this._scheduleDay = this._scheduleDay === day ? null : day;
+        this._render();
       } else if (action === "add-block") {
         (this._schedule[day] ||= []).push({ from: "09:00:00", to: "10:00:00" });
+        this._render();
+      } else if (action === "schedule-adjust") {
+        const time = this._schedule[day][Number(index)][field];
+        const minutes = Number(time.slice(0, 2)) * 60 + Number(time.slice(3, 5));
+        this._setScheduleMinutes(day, Number(index), field, minutes + Number(delta));
         this._render();
       } else if (action === "delete-block") {
         this._schedule[day].splice(Number(index), 1);
@@ -1592,6 +1958,25 @@ class ClimateControlCenter extends HTMLElement {
 
   _change(event) {
     const input = event.target;
+    if (input.dataset.overrideTime !== undefined && this._overrideEditor) {
+      if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(input.value) || Number(input.value.slice(3)) % 5) {
+        this._overrideEditor.error = "Choose a time in five-minute increments.";
+        this._overrideEditor.invalid = true;
+      } else {
+        this._overrideEditor.hour = Number(input.value.slice(0, 2));
+        this._overrideEditor.minute = Number(input.value.slice(3, 5));
+        this._overrideEditor.error = "";
+        this._overrideEditor.invalid = false;
+      }
+      this._render();
+      return;
+    }
+    if (input.dataset.historyFilter && this._setup) {
+      if (input.dataset.historyFilter === "mode") this._setup.actionHistoryMode = input.value;
+      else if (input.dataset.historyFilter === "status") this._setup.actionHistoryStatus = input.value;
+      this._render();
+      return;
+    }
     if (input.dataset.controlAutomation !== undefined && this._setup) {
       const id = input.dataset.controlAutomation;
       this._setup.selectedAutomations = this._setup.selectedAutomations.filter((value) => value !== id);
@@ -1618,6 +2003,9 @@ class ClimateControlCenter extends HTMLElement {
         ["ac_target", "ac_boost", "override", "ac_system"].forEach((key) => delete target[key]);
         if (!target.radiator) delete target.window;
       }
+      if (setupScope === "rooms" && field === "ac") {
+        CLIMATE_CENTER_AC_SETTINGS.forEach((key) => delete target[key]);
+      }
       this._setup.error = "";
       this._setup.message = "";
       this._invalidatePreview();
@@ -1626,12 +2014,21 @@ class ClimateControlCenter extends HTMLElement {
       return;
     }
     if (input.dataset.day && this._schedule) {
+      if (input.dataset.scheduleSlider !== undefined) return;
       if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(input.value) && !(input.dataset.field === "to" && input.value === "24:00")) {
         this._error = "Use a 24-hour time such as 06:30; an end time may also be 24:00.";
         this._render();
         return;
       }
       this._schedule[input.dataset.day][Number(input.dataset.index)][input.dataset.field] = `${input.value}:00`;
+      this._updateScheduleDaySummary(input.dataset.day);
+      const slider = input.closest?.(".schedule-time")?.querySelector("[data-schedule-slider]");
+      if (slider) {
+        const minutes = Number(input.value.slice(0, 2)) * 60 + Number(input.value.slice(3, 5));
+        const rounded = Math.min(Number(slider.max), Math.round(minutes / 5) * 5);
+        slider.value = String(rounded);
+        slider.setAttribute("aria-valuetext", `${String(Math.floor(rounded / 60)).padStart(2, "0")}:${String(rounded % 60).padStart(2, "0")}`);
+      }
     }
   }
 
@@ -1649,6 +2046,7 @@ class ClimateControlCenter extends HTMLElement {
       if (!match) throw new Error("This schedule is not UI-managed, or its storage ID could not be matched. Edit it in Home Assistant instead.");
       this._scheduleSnapshot = JSON.stringify(match);
       this._schedule = JSON.parse(JSON.stringify(match));
+      this._scheduleDay = null;
     } finally {
       this._loading = false;
       this._render();
@@ -1681,6 +2079,7 @@ class ClimateControlCenter extends HTMLElement {
 }
 
 ClimateControlCenter.styles = `
+  .override-dialog label{display:grid;grid-template-columns:1fr auto;align-items:center;gap:8px;margin:12px 0;font-weight:700}.override-dialog input[type=range]{grid-column:1 / -1;width:100%;height:44px;accent-color:var(--h-accent,#d4774f)}.override-dialog input[type=time]{max-width:140px;padding:8px;border:1px solid var(--h-border,#e9e1d8);border-radius:8px;background:var(--h-surface,#fff);color:inherit}
   :host{container-type:inline-size}
   :host{display:block;height:100%;min-height:0;color:var(--h-text,var(--primary-text-color,#2f2a25));font-family:var(--h-font,system-ui,sans-serif)}*{box-sizing:border-box}ha-card{height:100%;min-height:650px;background:var(--h-surface,var(--ha-card-background,#fffcf7));color:inherit;overflow:hidden}.shell{height:100%;min-height:650px;display:flex;flex-direction:column;padding:clamp(18px,2.4vw,36px);gap:18px}button,input,select{font:inherit}button{cursor:pointer;color:inherit}button:disabled{opacity:.45;cursor:not-allowed}button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--h-accent,#d4774f);outline-offset:2px}h1,h2,h3,p{margin:0}h1{font-size:clamp(28px,3vw,44px);letter-spacing:-.05em;line-height:1.1}h1 span{color:var(--h-accent,#d4774f)}h2{font-size:28px;letter-spacing:-.04em}p{color:var(--h-muted,#8c8278);font-size:14px;line-height:1.5}header{display:flex;justify-content:space-between;align-items:center;gap:16px}header p{margin-top:5px}.eyebrow{font-size:10px;font-weight:800;letter-spacing:.14em;color:var(--h-muted,#8c8278)}.brand{color:var(--h-accent,#d4774f);margin-bottom:8px}.header-pills{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end}.pill{border:1px solid var(--h-border,#e9e1d8);border-radius:99px;background:transparent;padding:9px 13px;font-size:12px;font-weight:700}.pill i,.summary i,.status i{display:inline-block;width:7px;height:7px;border-radius:50%;background:#c9c1b8;margin-right:6px}.pill i.on,.summary i.on{background:var(--h-sage,#6f9273)}.summary{display:grid;grid-template-columns:repeat(4,1fr);background:var(--h-surface-2,#f4eee8);border-radius:16px;padding:15px 20px;gap:12px}.summary div{border-right:1px solid var(--h-border,#ded8d0);display:grid;gap:5px}.summary div:last-child{border:0}.summary span{font-size:10px;letter-spacing:.1em;color:var(--h-muted,#8c8278);font-weight:800}.summary b{font-size:15px;text-transform:capitalize}nav{display:flex;border-bottom:1px solid var(--h-border,#e9e1d8);gap:28px}nav button{background:none;border:0;border-bottom:2px solid transparent;padding:8px 0 12px;color:var(--h-muted,#8c8278);font-weight:700}nav button.active{border-color:var(--h-accent,#d4774f);color:var(--h-text,#2f2a25)}.content{flex:1;min-height:0;overflow:auto}.workspace{height:100%;min-height:0;display:grid;grid-template-columns:minmax(210px, .7fr) minmax(0,2fr);gap:28px}.workspace aside{min-height:0;display:flex;flex-direction:column}.section-title{font-size:14px;font-weight:800;display:flex;justify-content:space-between;align-items:center;margin-bottom:12px}.section-title span{font-size:11px;color:var(--h-muted,#8c8278);font-weight:600}.room-list{overflow:auto;min-height:0}.room{width:100%;display:flex;align-items:center;text-align:left;gap:11px;padding:10px;border:0;background:transparent;border-radius:13px}.room.selected{background:var(--h-accent-soft,#f9e9df)}.room-icon{display:grid;place-items:center;width:34px;height:34px;border-radius:10px;background:var(--h-surface-2,#f4eee8);color:var(--h-accent,#d4774f);flex:none}.room-label{flex:1;display:grid;gap:3px;min-width:0}.room-label b{font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.room-label small{font-size:11px;color:var(--h-muted,#8c8278)}.room strong{font-size:14px}main{overflow:auto;min-width:0}.section-top{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;margin-bottom:20px}.section-top h2{margin:6px 0}.room-temp{font-size:34px;font-weight:800;letter-spacing:-.06em;text-align:right}.room-temp small{display:block;font-size:9px;letter-spacing:.08em;color:var(--h-muted,#8c8278)}.device-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px}.device{border:1px solid var(--h-border,#e9e1d8);border-radius:20px;padding:20px;background:var(--h-surface-2,#f8f4ef)}.device-top,.target{display:flex;justify-content:space-between;align-items:center}.status{font-size:13px;font-weight:700;margin-top:8px;text-transform:capitalize}.heat .status i{background:var(--h-accent,#d4774f)}.cool .status i{background:var(--h-sky,#5f8fb4)}.icon-btn{background:transparent;border:0;font-size:23px;color:var(--h-muted,#8c8278)}.target{margin:24px 0}.target>div:first-child{display:grid;gap:4px}.muted{color:var(--h-muted,#8c8278);font-size:12px}.target strong{font-size:35px;letter-spacing:-.06em}.stepper{display:flex;gap:6px}.stepper button,.day button{width:38px;height:38px;border:1px solid var(--h-border,#e9e1d8);background:var(--h-surface,#fff);border-radius:12px;font-size:20px}.boost{width:100%;border:0;border-radius:12px;text-align:left;padding:12px;background:var(--h-accent-soft,#f9e9df);font-weight:800;color:var(--h-accent,#d4774f)}.boost.active{background:var(--h-accent,#d4774f);color:white}.boost span{float:right;font-weight:500;font-size:11px}.details{margin-top:24px}.entity{display:flex;justify-content:space-between;width:100%;gap:8px;border:0;border-bottom:1px solid var(--h-border,#e9e1d8);background:transparent;padding:10px 0;text-align:left;font-size:12px}.entity span{color:var(--h-muted,#8c8278)}.entity b{font-weight:700}.panel{height:100%;overflow:auto}.segmented{display:inline-flex;background:var(--h-surface-2,#f4eee8);padding:4px;border-radius:12px;gap:4px}.segmented button{padding:10px 15px;border:0;border-radius:9px;background:transparent;font-weight:700}.segmented .selected{background:var(--h-surface,#fff);box-shadow:0 2px 6px #0001}.schedule-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:20px 0}.schedule-head b{font-size:16px}.primary{background:var(--h-accent,#d4774f);color:var(--h-on-accent,#fff);border:0;border-radius:12px;padding:11px 16px;font-weight:800;white-space:nowrap}.days{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:10px}.day{background:var(--h-surface-2,#f4eee8);border-radius:14px;padding:12px}.day>div:first-child{display:flex;justify-content:space-between;align-items:center;text-transform:capitalize;margin-bottom:8px}.day button{width:30px;height:30px}.blocks small,.note{color:var(--h-muted,#8c8278);font-size:11px}.block{display:flex;align-items:center;gap:4px;margin:4px 0}.block input{width:calc((100% - 48px)/2);min-width:0;border:1px solid var(--h-border,#e9e1d8);border-radius:8px;padding:5px;background:var(--h-surface,#fff);color:inherit;font-size:12px}.block span{font-size:10px}.block button{border:0;background:transparent;width:22px;font-size:18px}.note{margin-top:16px}.empty{min-height:180px;display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;color:var(--h-muted,#8c8278);gap:7px}.history-select{display:flex;gap:12px;flex-wrap:wrap}.history-select label{display:grid;gap:5px;font-size:11px;color:var(--h-muted,#8c8278);font-weight:700}.history-select select{background:var(--h-surface-2,#f4eee8);color:inherit;border:1px solid var(--h-border,#e9e1d8);border-radius:10px;padding:10px;min-width:180px}.history-card{margin-top:18px;background:var(--h-surface-2,#f4eee8);padding:25px;border-radius:18px}.history-card h3{margin:8px 0 25px}.timeline{height:44px;background:repeating-linear-gradient(45deg,transparent,transparent 4px,#8882 4px,#8882 8px);position:relative;border-radius:9px;overflow:hidden}.segment{position:absolute;height:100%}.hot{background:var(--h-accent,#d4774f)}.cold{background:var(--h-sky,#5f8fb4)}.idle{background:var(--h-sage,#6f9273)}.unknown{background:#aaa}.time-labels,.legend{display:flex;justify-content:space-between;gap:8px;color:var(--h-muted,#8c8278);font-size:11px;margin-top:8px}.legend{justify-content:flex-start;flex-wrap:wrap;gap:16px;margin-top:22px}.legend i{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:5px}.error{display:flex;justify-content:space-between;background:#a8323220;color:var(--error-color,#a83232);padding:10px 14px;border-radius:10px;font-size:13px}.error button{border:0;background:none;color:inherit;font-size:18px}
   .room-list{display:flex;flex-direction:column;flex:1}.room{flex:1;min-height:54px}.workspace main{display:flex;flex-direction:column}.device-grid{flex:1}.device{display:flex;flex-direction:column}.device .target{margin:auto 0}.device .boost{margin-top:12px}.details{flex:1;display:flex;flex-direction:column}.details .entity{flex:1}
@@ -1703,7 +2102,7 @@ ClimateControlCenter.styles = `
   .home-page{height:100%;overflow:auto;padding-right:4px}.home-intro{display:flex;justify-content:space-between;align-items:center;gap:12px}.home-intro h2{margin:6px 0}.home-link{min-height:44px;background:transparent;border:0;color:var(--h-accent,#d4774f);font-weight:800;white-space:nowrap}.home-link span{margin-left:5px}
   .home-scene{display:grid;grid-template-columns:minmax(155px,1fr) minmax(0,2.4fr) minmax(155px,1fr);align-items:center;gap:16px;margin:12px 0 20px}.home-stats{display:grid;gap:12px}.home-stat{min-width:0;min-height:112px;display:flex;align-items:flex-start;gap:12px;padding:17px;border:1px solid var(--h-border,#e9e1d8);border-radius:18px;background:var(--h-surface-2,#f4eee8);text-align:left}.home-stat>div,.home-stat>span:last-child{min-width:0;display:grid;gap:6px}.home-stat strong{font-size:clamp(17px,1.4vw,23px);line-height:1.15;letter-spacing:-.03em;text-transform:capitalize;overflow-wrap:anywhere}.home-stat small{font-size:11px;line-height:1.4;color:var(--h-muted,#8c8278)}.home-stat-button{width:100%;font:inherit;color:inherit}.home-stat-button:hover,.home-area:hover{border-color:var(--h-accent,#d4774f)}.stat-icon{display:grid;place-items:center;flex:none;width:38px;height:38px;border-radius:12px;font-size:19px}.heat-icon{background:var(--h-accent-soft,#f9e9df);color:var(--h-accent,#d4774f)}.cool-icon{background:#dcebf1;color:var(--h-sky,#5f8fb4)}.schedule-icon{background:#e2eadc;color:var(--h-sage,#6f9273)}
   .house-stage{position:relative;min-width:0;display:flex;justify-content:center;align-items:center;min-height:270px;border-radius:28px;background:radial-gradient(ellipse at 50% 55%,#f6eadb 0%,transparent 72%)}.house-stage svg{display:block;width:100%;max-height:390px}.house-badge{position:absolute;left:50%;bottom:4%;transform:translateX(-50%);display:grid;justify-items:center;gap:2px;white-space:nowrap;padding:10px 20px;background:var(--h-surface,#fffcf7);border:1px solid var(--h-border,#e9e1d8);border-radius:16px;box-shadow:0 6px 24px #5944341c}.house-badge span{font-size:9px;letter-spacing:.1em;color:var(--h-muted,#8c8278);font-weight:800}.house-badge strong{font-size:27px;line-height:1;letter-spacing:-.04em}.house-badge small{font-size:10px;color:var(--h-muted,#8c8278)}
-  .home-area-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr));gap:8px}.home-area{min-height:62px;min-width:0;display:flex;align-items:center;gap:8px;padding:10px 12px;border:1px solid var(--h-border,#e9e1d8);border-radius:14px;background:var(--h-surface-2,#f4eee8);text-align:left}.home-area>span:first-child{min-width:0;flex:1;display:grid;gap:3px}.home-area b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.home-area small{font-size:10px;color:var(--h-muted,#8c8278)}.home-area strong{font-size:16px}.home-arrow{color:var(--h-accent,#d4774f)}
+  .home-area-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr));gap:8px}.home-area{aspect-ratio:1;min-width:0;display:flex;flex-direction:column;align-items:stretch;gap:14px;padding:12px;border:1px solid var(--h-border,#e9e1d8);border-radius:14px;background:var(--h-surface-2,#f4eee8);text-align:left}.home-area-heading{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:start;gap:8px}.home-area-name{min-width:0;display:grid;gap:3px}.home-area b{overflow-wrap:anywhere}.home-area small{font-size:10px;color:var(--h-muted,#8c8278)}.home-area strong{font-size:22px;line-height:1;white-space:nowrap}.home-area-equipment{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;gap:12px}.home-equipment{flex:0 1 64px;min-width:0;aspect-ratio:1;display:grid;place-items:center;border-radius:14px}.home-equipment svg{width:80%;height:auto}
   .workspace main{display:flex;flex-direction:column}.device-grid{flex:0 0 auto}.space-insights{display:flex;flex-direction:column;flex:1 0 auto}.comfort-insight{display:flex;flex:1 0 260px;flex-direction:column;justify-content:flex-start}.comfort-insight .graph{height:auto;min-height:140px;flex:1}.outlook-insight{display:block;flex:none}.graph-scale{flex:0 0 26px}.graph-times{display:flex;justify-content:space-between;gap:2px;margin:5px 0 0 32px;color:var(--h-muted,#8c8278);font-size:10px;font-variant-numeric:tabular-nums}.graph-footer{margin:9px 0 10px}.graph svg .graph-grid{opacity:.7}.graph svg .room-line{stroke-width:3;stroke-linecap:round}.history-tile .graph{height:125px}
   @media (orientation:portrait){@container (min-width:761px){.home-page{display:flex;flex-direction:column}.home-scene{grid-template-columns:repeat(2,minmax(0,1fr));flex:1 0 auto}.house-stage{grid-column:1 / -1;grid-row:1}.house-stage svg{max-height:650px}.home-stats{grid-row:2;grid-template-columns:repeat(2,minmax(0,1fr))}.home-areas{display:flex;flex:1 0 auto;flex-direction:column}.home-area-grid{flex:1;grid-auto-rows:minmax(62px,1fr)}}}
   @container (max-width:760px){.home-intro{align-items:flex-start;flex-direction:column}.home-scene{grid-template-columns:1fr;gap:10px}.house-stage{order:-1;min-height:200px}.house-stage svg{max-height:270px}.home-stats{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.home-stat{min-height:105px;padding:12px}.home-stat strong{font-size:16px}.home-area-grid{grid-template-columns:repeat(auto-fit,minmax(min(100%,155px),1fr))}}
@@ -1715,8 +2114,9 @@ ClimateControlCenter.styles = `
   .graph svg .heat-line{stroke:#b65d36;stroke-width:2.5;stroke-dasharray:6 4}.graph svg .ac-line{stroke:#4e87ab;stroke-width:2;stroke-dasharray:2 4;stroke-dashoffset:3}
   .history-grid{min-height:100%;grid-auto-rows:minmax(340px,1fr);align-content:stretch}.history-tile{display:flex;flex-direction:column}.history-tile .graph{height:auto;flex:1;min-height:125px}.history-tile .activity-stack{flex:none;min-height:38px;align-content:start}
   .home-area.has-picture{position:relative;overflow:hidden}.home-area .area-picture{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;opacity:.24;pointer-events:none}.home-area.has-picture>*:not(.area-picture){position:relative;z-index:1}.area-image-error{color:var(--error-color,#a83232)!important}
+  .room.home-area{aspect-ratio:auto;gap:8px}.room.home-area.selected{border-color:var(--h-accent,#d4774f)}.room .home-area-equipment{flex:none}.room .home-equipment{flex-basis:44px}.room .room-summary{font-size:11px;line-height:1.4;overflow-wrap:anywhere}
   .comfort-metrics{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px}.comfort-metric{padding:5px 8px;border-radius:8px;font-size:11px;font-weight:750;line-height:1.2}.comfort-metric.low{background:#5f8fb426;color:var(--h-sky,#5f8fb4)}.comfort-metric.high,.comfort-metric.current-heat-target{background:#d4774f26;color:var(--h-accent,#b65d36)}.comfort-metric.current-ac-target{background:#5f8fb426;color:var(--h-sky,#5f8fb4)}.graph svg .comfort-range{fill:var(--h-sage,#6f9273);opacity:.09}.graph svg .comfort-bound{stroke:var(--h-sage,#6f9273);stroke-width:1;stroke-dasharray:2 5;opacity:.4}.graph svg .current-target-guide{stroke-width:1.5;stroke-dasharray:1 5;stroke-linecap:round}.graph svg .current-heat-target{stroke:#b65d36}.graph svg .current-ac-target{stroke:#4e87ab}.current-target-note{font-size:10px;line-height:1.35;color:var(--h-muted,#8c8278);margin-top:3px}
-  .week-head{margin-left:89px;margin-right:226px}.week-grid{position:relative}.week-now-area{position:absolute;inset:0 226px 0 89px;pointer-events:none;z-index:1}.week-now-marker{position:absolute;top:0;bottom:0;border-left:2px dashed var(--h-text,#2f2a25);opacity:.8;filter:drop-shadow(0 0 1px var(--h-surface,#fff))}.graph-key .week-now-key{width:12px;height:0;border-top:2px dashed var(--h-text,#2f2a25);border-radius:0;vertical-align:middle}
+  .week-head{margin-left:89px;margin-right:226px}.week-grid{position:relative}.week-day-name[aria-current="date"]{color:var(--h-accent,#b65d36)}.week-now-area{position:absolute;inset:0 226px 0 89px;pointer-events:none;z-index:1}.week-now-marker{position:absolute;top:0;bottom:0;border-left:2px dashed var(--h-text,#2f2a25);opacity:.8;filter:drop-shadow(0 0 1px var(--h-surface,#fff))}.graph-key .week-now-key{width:12px;height:0;border-top:2px dashed var(--h-text,#2f2a25);border-radius:0;vertical-align:middle}
   @container (max-width:700px){.week-head{margin-left:69px;margin-right:0}.week-now-area{left:69px;right:0}}
   nav{gap:clamp(4px,1vw,14px)}nav button{min-height:48px;padding:10px clamp(5px,1vw,16px);border-radius:12px 12px 0 0;font-size:clamp(14px,1vw,17px);font-weight:750;color:var(--h-text,#2f2a25)}nav button.active{background:var(--h-accent-soft,#f9e9df);color:var(--h-accent,#b65d36)}
   .home-scene{grid-template-rows:repeat(2,minmax(152px,1fr));align-items:stretch}.home-stats{display:contents}.home-stat{height:152px;align-self:center;align-items:center}.house-stage{grid-column:2;grid-row:1 / 3}.home-stats:first-child .home-stat:first-child{grid-column:1;grid-row:1}.home-stats:first-child .home-stat:last-child{grid-column:1;grid-row:2}.home-stats:last-child .home-stat:first-child{grid-column:3;grid-row:1}.home-stats:last-child .home-stat:last-child{grid-column:3;grid-row:2}
@@ -1726,8 +2126,17 @@ ClimateControlCenter.styles = `
   @media (orientation:landscape){@container (min-width:761px) and (max-width:1000px){.home-scene{grid-template-rows:repeat(2,minmax(188px,1fr))}.home-stat{height:188px}}}
   @container (max-width:500px){.home-scene{grid-template-rows:auto repeat(2,176px)}.home-stat{height:176px}}
   ha-card{position:relative}.setup-open{background:var(--h-surface-2,#f4eee8)}.setup-overlay{position:absolute;inset:0;z-index:10;display:flex;flex-direction:column;gap:12px;padding:clamp(18px,2.4vw,36px);background:var(--h-surface,var(--ha-card-background,#fffcf7));overflow:hidden}.setup-heading,.setup-section-head,.setup-footer{display:flex;justify-content:space-between;align-items:center;gap:16px}.setup-heading h2{margin-top:5px}.setup-close{width:48px;height:48px;border:1px solid var(--h-border,#e9e1d8);border-radius:14px;background:var(--h-surface-2,#f4eee8);font-size:26px}.setup-warning,.setup-alert,.setup-message{border-radius:12px;padding:12px 15px;font-size:13px;line-height:1.4}.setup-warning{background:#d4774f20;color:var(--h-text,#2f2a25)}.setup-alert{background:#a8323220;color:var(--error-color,#a83232)}.setup-message{background:#6f927320;color:var(--h-text,#2f2a25)}.setup-tabs{display:flex;gap:6px;overflow:auto;flex:none}.setup-tabs button,.setup-area-list button,.setup-secondary,.setup-remove{min-height:44px;border:1px solid var(--h-border,#e9e1d8);border-radius:12px;padding:10px 14px;background:var(--h-surface,#fff);font-weight:750;white-space:nowrap}.setup-tabs .selected,.setup-area-list .selected{background:var(--h-accent-soft,#f9e9df);color:var(--h-accent,#b65d36);border-color:transparent}.setup-body{flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:12px}.setup-card{background:var(--h-surface-2,#f4eee8);border-radius:18px;padding:18px;min-width:0}.setup-card h3,.setup-section-head h3{font-size:17px}.setup-section-head p{margin-top:5px}.setup-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-top:16px}.setup-field{display:flex;flex-direction:column;gap:6px;min-width:0;font-size:12px;font-weight:750}.setup-field input,.setup-field select{width:100%;min-width:0;min-height:46px;border:1px solid var(--h-border,#e9e1d8);border-radius:11px;padding:10px;background:var(--h-surface,#fff);color:inherit}.setup-areas{display:grid;grid-template-columns:minmax(150px,.45fr) minmax(0,1.55fr);gap:12px;min-height:0}.setup-area-list{display:flex;flex-direction:column;gap:6px;min-width:0}.setup-area-list button{text-align:left;overflow:hidden;text-overflow:ellipsis}.setup-remove{color:var(--error-color,#a83232)}.setup-preview{margin-top:16px;font-size:13px;line-height:1.6;overflow-wrap:anywhere}.setup-preview h3{margin:14px 0 6px}.setup-preview>div{border-bottom:1px solid var(--h-border,#e9e1d8);padding:7px 0}.setup-footer{flex:none;padding-top:8px;color:var(--h-muted,#8c8278);font-size:12px;font-weight:700}.setup-footer .primary{min-height:46px}
-  .setup-picker{min-width:0;border:1px solid var(--h-border,#e9e1d8);border-radius:11px;background:var(--h-surface,#fff)}.setup-picker summary{min-height:46px;padding:13px 28px 10px 10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer;position:relative;list-style:none}.setup-picker summary::-webkit-details-marker{display:none}.setup-picker summary:after{content:"▾";position:absolute;right:10px}.setup-picker-body{display:flex;flex-direction:column;gap:6px;padding:0 8px 8px}.setup-picker-body select{height:184px;padding:3px}.setup-picker-body option{padding:7px}.setup-picker-hint{color:var(--h-muted,#8c8278);font-weight:500}.preview-toolbar{display:flex;align-items:center;flex-wrap:wrap;gap:12px;margin-top:14px;font-size:12px}.preview-inputs{display:flex;flex-wrap:wrap;gap:8px 18px}.preview-inputs span{overflow-wrap:anywhere}.setup-preview>.preview-device{margin-top:12px;padding:12px 14px;border:0;border-radius:12px;background:#eeeae5;color:#2f2a25}.setup-preview>.preview-device--off{background:#444b50;color:#fff}.setup-preview>.preview-device--idle{background:#93989b}.setup-preview>.preview-device--heat{background:#e9a29b}.setup-preview>.preview-device--cool{background:#dcecf7}.preview-device>.preview-inputs{margin-top:4px}.action-history{max-height:260px;overflow-y:auto;border:1px solid var(--h-border,#e9e1d8);border-radius:12px;padding:4px 12px}.action-history-row{display:flex;flex-wrap:wrap;gap:4px 14px;padding:8px 0;border-bottom:1px solid var(--h-border,#e9e1d8);overflow-wrap:anywhere}.action-history-row:last-child{border-bottom:0}.action-history-row time{color:var(--h-muted,#8c8278)}
+  .setup-picker{min-width:0;border:1px solid var(--h-border,#e9e1d8);border-radius:11px;background:var(--h-surface,#fff)}.setup-picker summary{min-height:46px;padding:13px 28px 10px 10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer;position:relative;list-style:none}.setup-picker summary::-webkit-details-marker{display:none}.setup-picker summary:after{content:"▾";position:absolute;right:10px}.setup-picker-body{display:flex;flex-direction:column;gap:6px;padding:0 8px 8px}.setup-picker-body select{height:184px;padding:3px}.setup-picker-body option{padding:7px}.setup-picker-hint{color:var(--h-muted,#8c8278);font-weight:500}.preview-toolbar{display:flex;align-items:center;flex-wrap:wrap;gap:12px;margin-top:14px;font-size:12px}.preview-inputs{display:flex;flex-wrap:wrap;gap:8px 18px}.preview-inputs span{overflow-wrap:anywhere}.setup-preview>.preview-device{margin-top:12px;padding:12px 14px;border:0;border-radius:12px}.preview-device>.preview-inputs{margin-top:4px}.action-history{max-height:520px;overflow-y:auto;border:1px solid var(--h-border,#e9e1d8);border-radius:12px;padding:4px 12px}.action-history-row{display:flex;flex-wrap:wrap;gap:4px 14px;padding:8px 0;border-bottom:1px solid var(--h-border,#e9e1d8);overflow-wrap:anywhere}.action-history-row:last-child{border-bottom:0}.action-history-row time{color:var(--h-muted,#8c8278)}
+  .setup-card .setup-pauses-heading{margin:0}.setup-pauses-toggle{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;min-height:44px;padding:0;border:0;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}
+  .setup-preview>.preview-device{background:#eeeae5;color:#2f2a25}.setup-preview>.preview-device--off{background:#444b50;color:#fff}.setup-preview>.preview-device--idle{background:#93989b}.setup-preview>.preview-device--heat{background:#e9a29b}.setup-preview>.preview-device--cool{background:#dcecf7}
+  .action-history-head{flex-wrap:wrap}.action-history-controls{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:8px}.action-history-controls select{max-width:100%;min-height:44px;border:1px solid var(--h-border,#e9e1d8);border-radius:12px;padding:10px;background:var(--h-surface,#fff);color:inherit;font-weight:750}
+  .control-review{display:grid;gap:12px;margin-top:18px;padding:16px;border:1px solid var(--h-border,#e9e1d8);border-radius:14px;background:var(--h-surface,#fff);overflow-wrap:anywhere}.control-review .setup-section-head{flex-wrap:wrap}.control-review-item{display:grid;gap:6px;padding:12px;border-radius:12px;background:var(--h-surface-2,#f4eee8)}.control-review-item small{color:var(--h-muted,#8c8278)}.control-review-actions{display:flex;flex-wrap:wrap;gap:8px}.control-review-actions button{min-height:44px}.control-review>.primary{justify-self:start;min-height:44px}.control-review .setup-warning p{margin:8px 0}
+  .home-equipment{position:relative;background:#eeeae580;color:#2f2a25}.home-equipment--off{background:#444b5059;color:#2f2a25}.home-equipment--idle{background:#93989b70}.home-equipment--heat{background:#e9a29b70}.home-equipment--cool{background:#a7d2ef70}
+  .home-control-led{position:absolute;top:5px;left:5px;width:8px;height:8px;border:1px solid #ffffff99;border-radius:50%;background:var(--led-color);box-shadow:0 0 4px var(--led-color),inset 0 1px 2px #ffffff66}.home-control-led--scheduled{--led-color:#38a169}.home-control-led--manual{--led-color:#f0a535}.home-control-led--unknown{--led-color:#93989b}
   .setup-preview>.preview-outlook{margin:14px 0;padding:14px;border:0;border-radius:12px;background:var(--h-surface,#fff)}.preview-outlook h3{margin:0 0 8px}.preview-outlook>div+div{margin-top:8px}.preview-outlook p{margin:8px 0 0}
+  .days{grid-template-columns:1fr}.day{padding:16px}.day>div:first-child{margin-bottom:10px}.day button{width:44px;height:44px;min-width:44px}.blocks{display:grid;gap:12px}.block{display:block;margin:0;padding:12px;border:1px solid var(--h-border,#e9e1d8);border-radius:12px}.schedule-block-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:4px}.block .schedule-block-head button{width:44px;height:44px;border:1px solid var(--h-border,#e9e1d8);background:var(--h-surface,#fff)}.schedule-time{display:grid;grid-template-columns:46px 44px minmax(0,1fr) 44px 68px;align-items:center;gap:10px}.schedule-time+ .schedule-time{margin-top:6px}.schedule-time label{font-size:13px;font-weight:700}.block .schedule-time input[type=range]{width:100%;height:44px;margin:0;padding:0;border:0;background:transparent;accent-color:var(--h-accent,#d4774f);touch-action:pan-y}.schedule-time input[type=range]::-webkit-slider-thumb{width:28px;height:28px}.block .schedule-time-text{width:68px;height:44px;text-align:center;font-size:14px}.block .schedule-time button{width:44px;height:44px;border:1px solid var(--h-border,#e9e1d8);background:var(--h-surface,#fff);font-size:20px}@container (max-width:500px){.schedule-time{grid-template-columns:40px 44px minmax(0,1fr) 44px;gap:6px}.block .schedule-time-text{grid-column:3;grid-row:auto;width:100%}}
+  .day>div.schedule-day-head{margin:0}.day .schedule-day-toggle{width:100%;height:auto;min-height:54px;display:flex;justify-content:space-between;align-items:center;gap:12px;padding:4px 8px;border:0;background:transparent;text-align:left;font-size:16px}.schedule-day-toggle>span:first-child{min-width:0;display:grid;gap:5px}.schedule-day-toggle small{font-size:12px;color:var(--h-muted,#8c8278);overflow-wrap:anywhere;text-transform:none}.schedule-day-actions{display:flex;justify-content:flex-end;margin:8px 0}  .schedule-head>div{min-width:0;overflow-wrap:anywhere}.schedule-actions{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:8px}.schedule-actions button{min-height:44px;white-space:nowrap}.schedule-secondary{border:1px solid var(--h-border,#e9e1d8);border-radius:12px;padding:10px 16px;background:var(--h-surface,#fff);font-weight:750}.schedule-confirm-overlay{position:absolute;inset:0;z-index:20;display:grid;place-items:center;padding:20px;background:#0008}.schedule-confirm{width:min(100%,420px);border:1px solid var(--h-border,#e9e1d8);border-radius:18px;padding:22px;background:var(--h-surface,var(--ha-card-background,#fffcf7));box-shadow:0 10px 40px #0004}.schedule-confirm p{margin:10px 0 20px}.block .schedule-time input[type=range]{appearance:none;-webkit-appearance:none}.schedule-time input[type=range]::-webkit-slider-runnable-track{height:8px;border-radius:8px;background:var(--h-border,#c9c1b8)}.schedule-time input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;margin-top:-10px;border:2px solid var(--h-surface,#fff);border-radius:50%;background:var(--h-accent,#d4774f);box-shadow:0 1px 5px #0005}.schedule-time input[type=range]::-moz-range-track{height:8px;border-radius:8px;background:var(--h-border,#c9c1b8)}.schedule-time input[type=range]::-moz-range-thumb{width:26px;height:26px;border:2px solid var(--h-surface,#fff);border-radius:50%;background:var(--h-accent,#d4774f);box-shadow:0 1px 5px #0005}
+  .setup-card>section{margin-top:20px;padding-top:18px;border-top:1px solid var(--h-border,#e9e1d8)}.setup-card>section>p{margin-top:14px;font-size:12px;line-height:1.5;color:var(--h-muted,#8c8278)}
   .setup-pause{display:flex;justify-content:space-between;align-items:center;gap:12px;border-top:1px solid var(--h-border,#e9e1d8);padding:10px 0}.setup-pause>div{display:grid;gap:4px;min-width:0;font-size:13px;overflow-wrap:anywhere}.setup-pause small{color:var(--h-muted,#8c8278)}
   @container (max-width:700px){.setup-areas{grid-template-columns:1fr}.setup-area-list{flex-direction:row;overflow:auto}.setup-grid{grid-template-columns:1fr}.setup-section-head{align-items:flex-start;flex-wrap:wrap}}
   .setup-automation{display:flex;align-items:flex-start;gap:12px;min-height:54px;padding:12px;border:1px solid var(--h-border,#e9e1d8);border-radius:12px;background:var(--h-surface,#fff);cursor:pointer}.setup-automation input{flex:none;width:20px;height:20px;margin:2px 0;accent-color:var(--h-accent,#b65d36)}.setup-automation span{display:flex;flex-direction:column;gap:4px;min-width:0;overflow-wrap:anywhere}.setup-automation strong{font-size:13px}.setup-automation small{color:var(--h-muted,#8c8278);font-size:12px}

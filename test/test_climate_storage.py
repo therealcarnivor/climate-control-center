@@ -101,10 +101,22 @@ class ConfigurationStoreTests(unittest.IsolatedAsyncioTestCase):
         await handover.async_arm(legacy, 3)
         expected = {"active": True, "legacy": list(legacy), "revision": 3}
         self.assertEqual(await HandoverStore(self.hass).async_load(), expected)
+        settings = {"climate.ac": {"fan_mode": "low", "swing_mode": "vertical"}}
+        await handover.async_set_ac_settings(settings)
+        self.assertEqual(await HandoverStore(self.hass).async_load(), {**expected, "ac_settings": settings})
+        with self.assertRaisesRegex(ValueError, "Invalid stored AC settings"):
+            HandoverStore._validate({**expected, "ac_settings": {"climate.ac": {"unknown": "value"}}})
         with self.assertRaisesRegex(ValueError, "requires review"):
             await handover.async_arm(legacy, 3)
         await handover.async_disarm()
-        self.assertEqual(await HandoverStore(self.hass).async_load(), {"active": False})
+        inactive = {"active": False, "ac_settings": settings}
+        self.assertEqual(await HandoverStore(self.hass).async_load(), inactive)
+        await handover.async_arm(legacy, 3)
+        self.assertEqual(
+            await HandoverStore(self.hass).async_load(),
+            {**expected, "ac_settings": settings},
+        )
+        await handover.async_disarm()
         await handover._store.async_save({"active": True, "legacy": ["automation.heat", "automation.heat"], "revision": 3})
         with self.assertRaisesRegex(ValueError, "Invalid stored handover"):
             await handover.async_load()
