@@ -137,19 +137,25 @@ class PlannerTests(unittest.TestCase):
         self.assertIn(Action("climate.radiator", "set_temperature", 21.0), actions)
         self.assertEqual(self.states["climate.ac"].state, "off")
 
-    def test_manual_radiator_off_expires_at_next_schedule_boundary(self):
+    def test_manual_radiator_off_holds_through_same_day_schedule_boundaries(self):
         self.put("schedule.heat", "on", age=600)
-        override = {"climate.radiator": {
+        off_until_next_day = {
             "mode": "off", "at": (NOW - timedelta(minutes=5)).isoformat(),
-            "schedule": "schedule.heat",
-        }}
+            "resume_after": "2026-12-19", "resume_timezone": "UTC",
+        }
+        override = {
+            "climate.radiator": {**off_until_next_day, "schedule": "schedule.heat"},
+            "climate.ac": {**off_until_next_day, "schedule": "schedule.ac"},
+        }
         self.assertNotIn(Action("climate.radiator", "set_hvac_mode", "heat"), self.plan(manual_modes=override).actions)
         self.put("schedule.heat", "off", age=60)
         self.put("climate.radiator", "heat", {"temperature": 21, "hvac_action": "heating"})
         self.assertIn(Action("climate.radiator", "set_hvac_mode", "off"), self.plan(manual_modes=override).actions)
         self.put("schedule.heat", "on", age=30)
         self.put("climate.radiator", "off", {"temperature": 21, "hvac_action": "idle"})
-        self.assertIn(Action("climate.radiator", "set_hvac_mode", "heat"), self.plan(manual_modes=override).actions)
+        self.assertNotIn(Action("climate.radiator", "set_hvac_mode", "heat"), self.plan(manual_modes=override).actions)
+        self.put("climate.ac", "cool", {"temperature": 22, "hvac_action": "cooling"})
+        self.assertIn(Action("climate.ac", "set_hvac_mode", "off"), self.plan(manual_modes=override).actions)
 
     def test_manual_radiator_heat_allows_boiler_demand_outside_schedule(self):
         self.put("schedule.heat", "off", age=600)

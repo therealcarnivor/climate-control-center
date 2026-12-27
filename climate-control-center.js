@@ -180,6 +180,7 @@ class ClimateControlCenter extends HTMLElement {
   }
 
   connectedCallback() {
+    this._render();
     this._startData();
   }
 
@@ -213,6 +214,7 @@ class ClimateControlCenter extends HTMLElement {
     }, CLIMATE_CENTER_REFRESH_MS);
     if (!this._clockTimer) this._clockTimer = setInterval(() => {
       if (this._tab === "schedules") this._updateScheduleNow();
+      if (this._tab === "home") this._updateHomeScene();
       void this._refreshSharedConfiguration();
     }, 30000);
   }
@@ -344,8 +346,14 @@ class ClimateControlCenter extends HTMLElement {
         room.ac, room.ac_target, room.ac_boost, room.sensor, room.override, room.window])].filter(Boolean);
   }
 
+  static getConfigForm() { return { schema: [] }; }
+
   getCardSize() { return 12; }
-  getGridOptions() { return { columns: 12, min_columns: 6, rows: 10, min_rows: 6 }; }
+  getGridOptions() {
+    return this._isEmbeddedInYad()
+      ? { columns: 12, min_columns: 6, rows: 10, min_rows: 6 }
+      : { columns: "full", min_columns: 6, rows: 11, min_rows: 11 };
+  }
   static getStubConfig() { return {}; }
 
   _state(id) { return id && this._hass?.states?.[id]; }
@@ -674,22 +682,22 @@ class ClimateControlCenter extends HTMLElement {
   _header() {
     const heat = this._value(this._config.heating_schedule);
     const ac = this._value(this._config.ac_schedule);
-    const boiler = this._state(this._config.boiler);
-    return `<header><div><div class="eyebrow brand">HOME / CLIMATE</div><h1>Climate control<span>.</span></h1><p>Your home, in its comfort zone.</p></div><div class="header-pills"><button class="pill" data-action="more" data-id="${ccEscape(this._config.occupancy)}"><i class="${this._value(this._config.occupancy) === "on" ? "on" : ""}"></i> ${this._value(this._config.occupancy) === "on" ? "Home" : ccEscape(this._value(this._config.occupancy))}</button><button class="pill" data-action="more" data-id="${ccEscape(this._config.boiler)}">Boiler · ${ccEscape(boiler?.attributes?.hvac_action || boiler?.state || "unavailable")}</button><button class="pill setup-open" data-action="setup-open">⚙ Setup</button></div></header>
+    return `<header><div><div class="eyebrow brand">HOME / CLIMATE</div><h1>Climate control<span>.</span></h1><p>Your home, in its comfort zone.</p></div><div class="header-pills"><span class="pill"><i class="${this._value(this._config.occupancy) === "on" ? "on" : ""}"></i> ${this._value(this._config.occupancy) === "on" ? "Home" : ccEscape(this._value(this._config.occupancy))}</span><button class="pill setup-open" data-action="setup-open">⚙ Setup</button></div></header>
       <div class="summary"><div><span>HEATING SCHEDULE</span><b><i class="${heat === "on" ? "on" : ""}"></i>${ccEscape(heat)}</b></div><div><span>AC SCHEDULE</span><b><i class="${ac === "on" ? "on" : ""}"></i>${ccEscape(ac)}</b></div><div><span>OUTSIDE</span><b>${ccEscape(this._temperature(this._available(this._config.outdoor) ? this._value(this._config.outdoor) : this._state(this._config.weather)?.attributes?.temperature))}</b></div><div><span>MULTISPLITS</span><b>${this._config.systems.map((id) => ccEscape(this._value(id))).join(" · ")}</b></div></div>`;
   }
 
   _equipmentSummary(ids, activeActions, getAction) {
     const unique = [...new Set(ids.filter(Boolean))];
-    let active = 0, unknown = 0;
+    let active = 0, idle = 0, unknown = 0;
     for (const id of unique) {
       const state = this._state(id);
       const action = getAction ? getAction(id)
         : this._available(id) ? state?.attributes?.hvac_action || (state?.state === "off" ? "off" : "") : "";
       if (activeActions.includes(action)) active++;
+      else if (action === "idle") idle++;
       else if (!["idle", "off", "heating", "cooling", "drying", "fan"].includes(action)) unknown++;
     }
-    return { total: unique.length, active, unknown };
+    return { total: unique.length, active, idle, unknown };
   }
 
   _averageComparison(rooms, kind) {
@@ -729,15 +737,97 @@ class ClimateControlCenter extends HTMLElement {
     return { mode: "scheduled", label: "Scheduled control" };
   }
 
+  _equipmentIconShape(kind) {
+    if (kind === "radiator") return `<rect x="11" y="15" width="42" height="34" rx="4"/><path d="M20 20v24m8-24v24m8-24v24m8-24v24M5 25h6m42 0h6M17 49v6m30-6v6"/>`;
+    if (kind === "ac") return `<rect x="6" y="13" width="52" height="27" rx="6"/><path d="M12 32h40m-36 8v7c0 5-4 5-4 9m20-16v16m16-16v7c0 5 4 5 4 9M46 21h5"/>`;
+    return `<rect x="13" y="6" width="38" height="49" rx="6"/><path d="M21 45h22M25 55v4m14-4v4M32 16c3 5 7 8 7 13a7 7 0 0 1-14 0c0-3 2-6 4-8 0 3 2 4 3 4 2-3 1-6 0-9Z"/>`;
+  }
+
   _homeEquipment(room, kind) {
     if (!room[kind]) return "";
     const status = this._roomDeviceStatus(room, kind);
     const control = this._homeControlStatus(room, kind);
     const label = `${kind === "radiator" ? "Radiator" : "Air conditioner"}: ${{ heat: "Heating", cool: "Cooling", idle: "Idle", off: "Off", unknown: "Unknown" }[status]} · ${control.label}`;
-    const shape = kind === "radiator"
-      ? `<rect x="11" y="15" width="42" height="34" rx="4"/><path d="M20 20v24m8-24v24m8-24v24m8-24v24M5 25h6m42 0h6M17 49v6m30-6v6"/>`
-      : `<rect x="6" y="13" width="52" height="27" rx="6"/><path d="M12 32h40m-36 8v7c0 5-4 5-4 9m20-16v16m16-16v7c0 5 4 5 4 9M46 21h5"/>`;
-    return `<span class="home-equipment home-equipment--${status}" role="img" aria-label="${label}" title="${label}"><span class="home-control-led home-control-led--${control.mode}" aria-hidden="true"></span><svg viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${shape}</svg></span>`;
+    return `<span class="home-equipment home-equipment--${status}" role="img" aria-label="${label}" title="${label}"><span class="home-control-led home-control-led--${control.mode}" aria-hidden="true"></span><svg viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${this._equipmentIconShape(kind)}</svg></span>`;
+  }
+
+  _homeSceneTime(date = new Date()) {
+    const parts = new Intl.DateTimeFormat("en", {
+      timeZone: this._hass?.config?.time_zone || undefined,
+      hour: "numeric",
+      hourCycle: "h23",
+    }).formatToParts(date);
+    const hour = Number(parts.find((part) => part.type === "hour")?.value);
+    if (hour >= 5 && hour < 7) return "dawn";
+    if (hour >= 7 && hour < 11) return "morning";
+    if (hour >= 11 && hour < 14) return "lunchtime";
+    if (hour >= 14 && hour < 17) return "afternoon";
+    if (hour >= 17 && hour < 19) return "evening";
+    if (hour >= 19 && hour < 21) return "dusk";
+    return "night";
+  }
+
+  _homeSunPosition(timeOfDay) {
+    return {
+      dawn: [112, 110],
+      morning: [570, 110],
+      lunchtime: [336, 25],
+      afternoon: [570, 110],
+      evening: [575, 240],
+      dusk: [112, 140],
+    }[timeOfDay] || null;
+  }
+
+  _homeSceneWeather() {
+    const state = this._state(this._config.weather)?.state;
+    const conditions = {
+      sunny: "sunny",
+      "clear-night": "clear-night",
+      partlycloudy: "partly-cloudy",
+      cloudy: "cloudy",
+      rainy: "rain",
+      pouring: "heavy-rain",
+      snowy: "snow",
+      "snowy-rainy": "sleet",
+      fog: "fog",
+      lightning: "lightning",
+      "lightning-rainy": "storm",
+      hail: "hail",
+      windy: "windy",
+      "windy-variant": "windy",
+      exceptional: "exceptional",
+    };
+    return conditions[state] || "none";
+  }
+
+  _homeRainDrops() {
+    let seed = 0x51f15e;
+    const random = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 0x100000000;
+    };
+    return Array.from({ length: 48 }, () => {
+      const duration = 1.8 + random() * 3.8;
+      return `<i style="--rain-x:${(random() * 100).toFixed(2)}%;--rain-duration:${duration.toFixed(2)}s;--rain-delay:${(-random() * duration).toFixed(2)}s;--rain-width:${(1.8 + random() * 1.5).toFixed(1)}px;--rain-height:${(5 + random() * 5).toFixed(1)}px;--rain-opacity:${(0.35 + random() * 0.4).toFixed(2)};--rain-drift:${(-9 + random() * 18).toFixed(1)}px"></i>`;
+    }).join("");
+  }
+
+  _updateHomeScene() {
+    const stage = this.shadowRoot.querySelector(".house-stage");
+    if (!stage) return;
+    const timeOfDay = this._homeSceneTime();
+    const weather = this._homeSceneWeather();
+    stage.dataset.timeOfDay = timeOfDay;
+    stage.dataset.weather = weather;
+    const caption = `${timeOfDay === "night" ? "Night" : timeOfDay[0].toUpperCase() + timeOfDay.slice(1)}${weather !== "none" ? ` · ${weather.replace("-", " ")}` : ""}`;
+    stage.querySelector(".house-condition").textContent = caption;
+    const sunPosition = this._homeSunPosition(timeOfDay);
+    for (const orb of stage.querySelectorAll(".sky-sun, .sky-sun-halo")) {
+      if (sunPosition) {
+        orb.setAttribute("cx", sunPosition[0]);
+        orb.setAttribute("cy", sunPosition[1]);
+      }
+    }
   }
 
   _areaTile(room, index, list = false) {
@@ -752,6 +842,10 @@ class ClimateControlCenter extends HTMLElement {
 
   _homeView() {
     const rooms = this._config.rooms;
+    const timeOfDay = this._homeSceneTime();
+    const weather = this._homeSceneWeather();
+    const sceneCaption = `${timeOfDay === "night" ? "Night" : timeOfDay[0].toUpperCase() + timeOfDay.slice(1)}${weather !== "none" ? ` · ${weather.replace("-", " ")}` : ""}`;
+    const sunPosition = this._homeSunPosition(timeOfDay);
     const heat = this._equipmentSummary(rooms.map((room) => room.radiator), ["heating"], (id) => {
       const room = rooms.find((item) => item.radiator === id);
       return ccRadiatorActivity(this._state(id), this._state(room?.running), !!room?.running);
@@ -770,10 +864,15 @@ class ClimateControlCenter extends HTMLElement {
       const color = state === "active" && comparison ? ccTemperatureColor(comparison.current, comparison.target) : "#9d9690";
       return `<path class="flow-underlay" d="${path}"></path><path class="flow-line ${state}" style="--flow-color:${color}" d="${path}"></path>`;
     };
-    const status = (summary, label) => summary.total ? `${summary.active} ${label} · ${summary.total} configured${summary.unknown ? ` · ${summary.unknown} unknown` : ""}` : "None configured";
-    const flowLabel = (summary, heating, label, x, textX, anchor) => summary.active
-      ? `<g class="flow-count"><rect x="${x}" y="161" width="130" height="51" rx="10"></rect><text x="${x + 10}" y="179" class="flow-count-name">${label}</text><text x="${x + 10}" y="200" class="flow-count-value">${heating.active} heating now</text></g>`
-      : `<text x="${textX}" y="${anchor ? 202 : 207}" ${anchor ? 'text-anchor="end" ' : ""}class="flow-label">${label}</text>`;
+    const status = (summary, label) => summary.total ? `${summary.active} ${label} · ${summary.idle} idle · ${summary.total} configured${summary.unknown ? ` · ${summary.unknown} unknown` : ""}` : "None configured";
+    const flowLabel = (value, label, kind, x, y) =>
+      `<g class="flow-count"><rect x="${x}" y="${y}" width="150" height="51" rx="10"></rect><g class="flow-count-icon" transform="translate(${x + 7} ${y + 10}) scale(.48)" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">${this._equipmentIconShape(kind)}</g><text x="${x + 42}" y="${y + 18}" class="flow-count-name">${label}</text><text x="${x + 42}" y="${y + 39}" class="flow-count-value">${value}</text></g>`;
+    const heatingCount = (summary) => !summary.total ? "Not configured"
+      : summary.unknown && !summary.active ? "Unknown"
+      : `${summary.active}${summary.unknown ? "+" : ""} heating now`;
+    const boilerLabel = !boilerActivity.total ? "Not configured"
+      : boilerActivity.unknown ? "Unknown"
+      : boilerActivity.active ? "Heating now" : boiler === "off" ? "Off" : "Idle";
     return `<div class="home-page">
       <div class="home-intro"><div><h2>Your climate, in focus.</h2><p>A live snapshot of your connected heating and cooling.</p></div><button class="home-link" data-action="tab" data-tab="history">Explore history <span>↗</span></button></div>
       <div class="home-scene">
@@ -781,26 +880,46 @@ class ClimateControlCenter extends HTMLElement {
           <div class="home-stat"><span class="stat-icon heat-icon">♨</span><div><span class="eyebrow">RADIATORS</span><strong>${heat.active} heating</strong><small>${ccEscape(status(heat, "heating"))}</small><small>${ccEscape(comparisonText(heatComparison))}</small></div></div>
           <div class="home-stat"><span class="stat-icon cool-icon">❄</span><div><span class="eyebrow">AIR CONDITIONING</span><strong>${ac.active} active</strong><small>${ccEscape(status(ac, "active"))}${ac.active ? ` · ${acHeating.active} heating now` : ""}</small><small>${ccEscape(comparisonText(acComparison))}</small></div></div>
         </div>
-        <div class="house-stage" aria-hidden="true"><svg viewBox="0 0 680 460" role="presentation">
-          <ellipse cx="343" cy="398" rx="286" ry="34" fill="#8e7e6c" opacity=".14"/>
-          <path d="M76 361 322 222 602 357 356 450Z" fill="#cfdcc9"/><path d="M98 360 323 234 579 356 356 431Z" fill="#e5e8d8"/>
-          <path d="M175 160 267.5 150 360 250 360 385 175 295Z" fill="#f3e7d7"/>
-          <path d="M360 250 520 160 520 295 360 385Z" fill="#d9bda5"/>
-          <path d="M175 160 335 70 427.5 60 267.5 150Z" fill="#d8a489"/>
-          <path d="M267.5 150 427.5 60 520 160 360 250Z" fill="#b47a62"/>
-          <path d="M175 160 267.5 150 360 250" fill="none" stroke="#a66d58" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
-          <path d="M267.5 150 427.5 60 M360 250 520 160" fill="none" stroke="#995f4c" stroke-width="5" stroke-linecap="round"/>
-          <path d="M286 170 446 80 M309 195 469 105 M332 220 492 130" fill="none" stroke="#e4b59b" stroke-width="2" opacity=".45"/>
-          <path d="M198 190 249 215 249 264 198 239Z M278 229 329 254 329 289 278 264Z" fill="#98b9bd" stroke="#fff9f1" stroke-width="6" stroke-linejoin="round"/>
-          <path d="M223 203V251 M198 215 249 240 M303 242V277 M278 247 329 272" fill="none" stroke="#fff9f1" stroke-width="3"/>
-          <path d="M382 263 427 238 427 290 382 315Z M449 225 495 199 495 251 449 277Z" fill="#8daeb2" stroke="#fff9f1" stroke-width="6" stroke-linejoin="round"/>
-          <path d="M404 251V303 M472 212V264 M382 289 427 264 M449 251 495 225" fill="none" stroke="#fff9f1" stroke-width="3"/>
-          <path d="M266 286 309 307 309 360 266 339Z" fill="#aa806a" stroke="#f8ecdf" stroke-width="4"/><circle cx="301" cy="334" r="2.5" fill="#f7d893"/>
-          <path d="M119 357v-48" stroke="#9c8973" stroke-width="7" stroke-linecap="round"/><circle cx="119" cy="300" r="29" fill="#91aa8d"/><circle cx="100" cy="311" r="19" fill="#aabca1"/><circle cx="139" cy="313" r="20" fill="#829e81"/>
-          <path d="M561 350v-31" stroke="#9c8973" stroke-width="5" stroke-linecap="round"/><circle cx="561" cy="311" r="22" fill="#9eb496"/>
+        <div class="house-stage" data-time-of-day="${timeOfDay}" data-weather="${weather}" aria-hidden="true"><span class="house-condition">${ccEscape(sceneCaption)}</span><div class="house-rain">${this._homeRainDrops()}</div><svg viewBox="0 0 680 460" role="presentation">
+          <g class="sky-stars" fill="#f6e8be"><circle cx="71" cy="100" r="1.8"/><circle cx="124" cy="65" r="1.4"/><circle cx="190" cy="91" r="1.2"/><circle cx="542" cy="56" r="1.7"/><circle cx="604" cy="96" r="1.4"/><circle cx="583" cy="165" r="1.1"/><circle cx="475" cy="35" r="1.2"/><circle cx="41" cy="172" r="1.1"/></g>
+          <circle class="sky-sun-halo" cx="${sunPosition?.[0] || 112}" cy="${sunPosition?.[1] || 220}" r="42"/>
+          <circle class="sky-sun" cx="${sunPosition?.[0] || 112}" cy="${sunPosition?.[1] || 220}" r="23"/>
+          <path class="sky-cloud sky-cloud--left" d="M37 145c0-11 9-20 20-20 5-12 22-15 32-5 13-1 22 8 22 21H37Z"/>
+          <path class="sky-cloud sky-cloud--right" d="M525 188c0-9 7-16 16-16 5-10 18-12 26-4 10-1 18 7 18 17h-60Z"/>
+          <path class="sky-moon" d="M565 75a28 28 0 1 0 28 42 25 25 0 0 1-28-42Z"/>
+          <ellipse cx="343" cy="402" rx="286" ry="28" fill="#253238" opacity=".14"/>
+          <path class="house-ground" d="M76 361 322 222 602 357 356 450Z" fill="#879589"/>
+          <path class="house-lawn" d="M96 359 323 233 582 356 356 434Z" fill="#a8b4a2"/>
+          <path d="M94 361 175 315 235 345 155 393Z M454 349 548 304 586 324 490 370Z" fill="#778c78"/>
+          <path d="M288 349 318 334 422 389 392 405Z" fill="#c4b8a5"/>
+          <path d="M302 356 314 350 403 397 391 403Z" fill="#ddd1bf" opacity=".8"/>
+          <g class="landscaping">
+            <path d="M116 354v-48m0 22-18-17m18 8 19-21m-19 8-2-26" fill="none" stroke="#645b4e" stroke-width="5" stroke-linecap="round"/>
+            <path d="M91 315 83 297l13-16 20-5 18 10 5 18-13 16-20 5Z" fill="#718574"/>
+            <path d="m92 293 12-15 17-2 12 10-7 12-17 4Z" fill="#8a9a87"/>
+            <path d="m119 315 8-18 17-9 12 9 2 17-14 14-18-2Z" fill="#657c6c"/>
+            <path d="M560 349v-34m0 19-12-11m12 4 14-14" fill="none" stroke="#645b4e" stroke-width="4" stroke-linecap="round"/>
+            <path d="m540 318 1-15 11-11 15 1 8 11-4 14-14 7-13-2Z" fill="#7c8e7b"/>
+            <path d="m562 309 8-14 13-4 10 9-1 14-11 9-14-3Z" fill="#687f6e"/>
+          </g>
+          <g class="house-structure">
+            <path class="house-facade" d="M175 160 267.5 150 360 250 360 385 175 295Z" fill="#ded6ca"/>
+            <path class="house-side" d="M360 250 520 160 520 295 360 385Z" fill="#b9b1a5"/>
+            <path class="house-roof-back" d="M175 160 335 70 427.5 60 267.5 150Z" fill="#77736d"/>
+            <path class="house-roof-front" d="M267.5 150 427.5 60 520 160 360 250Z" fill="#5f5b56"/>
+            <path d="M175 160 267.5 150 360 250" fill="none" stroke="#4d4a46" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M267.5 150 427.5 60 M360 250 520 160" fill="none" stroke="#494642" stroke-width="4" stroke-linecap="round"/>
+            <path d="M286 170 446 80 M309 195 469 105 M332 220 492 130" fill="none" stroke="#a7a29a" stroke-width="1.5" opacity=".55"/>
+            <path class="house-window" d="M198 190 249 215 249 264 198 239Z M278 229 329 254 329 289 278 264Z M382 263 427 238 427 290 382 315Z M449 225 495 199 495 251 449 277Z" fill="#607b84" stroke="#e4ded4" stroke-width="3.5" stroke-linejoin="round"/>
+            <path d="M223 202 223 251 M198 215 249 240 M303 241 303 277 M278 247 329 272 M404 251V303 M472 212V264 M382 289 427 264 M449 251 495 225" fill="none" stroke="#d7d4ca" stroke-width="2"/>
+            <path d="m204 196 33 16m-34 7 28 14m53 3 35 17m-36 7 28 14m77-47 29-16m-29 28 29-16m42-47 29-16m-29 28 29-16" fill="none" stroke="#d4e0df" stroke-width="2" opacity=".55"/>
+            <path d="M266 286 309 307 309 360 266 339Z" fill="#56655e" stroke="#d1c7b9" stroke-width="3"/>
+            <path d="m273 294 29 14v18l-29-14Z M273 319l29 14v17l-29-14Z" fill="none" stroke="#8b9788" stroke-width="1.5"/>
+            <circle cx="300" cy="334" r="2.5" fill="#c7aa72"/>
+          </g>
           ${flow(heat, heatComparison, "M18 224 H112 L205 271")}${flow(ac, acComparison, "M662 219 H582 L477 274")}${flow(boilerActivity, heatComparison, "M662 328 H570 L473 349")}
           <circle cx="205" cy="271" r="6" fill="#fff9f1" stroke="#b5856d" stroke-width="3"/><circle cx="477" cy="274" r="6" fill="#fff9f1" stroke="#b5856d" stroke-width="3"/><circle cx="473" cy="349" r="6" fill="#fff9f1" stroke="#b5856d" stroke-width="3"/>
-          ${flowLabel(heat, heat, "RADIATORS", 8, 20, false)}${flowLabel(ac, acHeating, "AIR CONDITIONING", 542, 660, true)}<text x="660" y="311" text-anchor="end" class="flow-label">BOILER</text>
+          ${flowLabel(heatingCount(heat), "RADIATORS", "radiator", 8, 161)}${flowLabel(heatingCount(acHeating), "AIR CONDITIONING", "ac", 522, 161)}${flowLabel(boilerLabel, "BOILER", "boiler", 522, 266)}
         </svg><div class="house-badge"><span>AVERAGE AREA TEMPERATURE</span><strong>${ccEscape(average)}</strong><small>${temperatures.length ? `${temperatures.length} of ${rooms.length} areas reporting` : "No readings available"}</small></div></div>
         <div class="home-stats">
           <button class="home-stat home-stat-button" data-action="more" data-id="${ccEscape(this._config.boiler)}" ${this._config.boiler ? "" : "disabled"}><span class="stat-icon heat-icon">◉</span><span><span class="eyebrow">BOILER</span><strong>${ccEscape(boiler)}</strong><small>${ccEscape(boilerActivity.unknown || !boilerActivity.total ? "Activity unknown" : "Tap for details ↗")}</small></span></button>
@@ -1587,6 +1706,13 @@ class ClimateControlCenter extends HTMLElement {
     return `<div class="action-history-controls"><select aria-label="Filter history by type" data-history-filter="mode">${options(modes, setup.actionHistoryMode)}</select><select aria-label="Filter history by outcome" data-history-filter="status">${options(statuses, setup.actionHistoryStatus)}</select><button class="setup-secondary" data-action="setup-refresh-action-history" ${setup.actionHistoryLoading ? "disabled" : ""}>${setup.actionHistoryLoading ? "Loading…" : "Refresh history"}</button></div>`;
   }
 
+  _isEmbeddedInYad() {
+    for (let node = this.parentNode; node; node = node.parentNode || node.host) {
+      if (node.localName === "yad-widget-card") return true;
+    }
+    return false;
+  }
+
   _setupView() {
     const setup = this._setup;
     const status = setup.controlStatus;
@@ -1617,7 +1743,7 @@ class ClimateControlCenter extends HTMLElement {
     if (setup.tab === "global") {
       body = `<div class="setup-card"><div class="setup-section-head"><div><h3>Shared entities</h3><p>Choose the schedules, occupancy and equipment used throughout your home. New installation? Create the required helpers in Home Assistant and select them here. <a href="https://github.com/therealcarnivor/climate-control-center#creating-helpers" target="_blank" rel="noopener noreferrer">Helper setup guide</a></p><p>Copy dashboard setup is optional; it copies the card's current entities, not automations.</p></div><button class="setup-secondary" data-action="setup-import">Copy dashboard setup</button></div><div class="setup-grid">
         ${field("Occupancy", "occupancy", ["input_boolean"])}${field("Heating schedule", "heating_schedule", ["schedule"])}${field("AC schedule", "ac_schedule", ["schedule"])}${field("Boiler", "boiler", ["climate"])}${field("Outdoor temperature", "outdoor", ["sensor"])}${field("Weather fallback", "weather", ["weather"])}
-      </div></div>`;
+      </div></div><section class="setup-card" aria-label="YAD embedding"><h3>YAD embedding</h3><p>${this._isEmbeddedInYad() ? "YAD embedding detected for this card." : "YAD embedding not detected for this card."}</p></section>`;
     } else if (setup.tab === "systems") {
       body = `<div class="setup-section-head"><div><h3>Multisplit systems</h3><p>Group indoor units that share one outdoor unit.</p></div><button class="setup-secondary" data-action="setup-add-system">＋ Add system</button></div>${draft.systems.length ? draft.systems.map((system, index) => `<div class="setup-card"><div class="setup-section-head"><h3>${ccEscape(system.name || "New system")}</h3><button class="setup-remove" data-action="setup-remove-system" data-index="${index}">Remove</button></div><div class="setup-grid"><label class="setup-field"><span>System name</span><input data-setup-scope="systems" data-field="name" data-index="${index}" value="${ccEscape(system.name)}"></label>${this._setupSelect("Mode helper (required for AC control)", "systems", "mode_helper", index, system.mode_helper, ["input_select"])}</div></div>`).join("") : `<div class="empty">No multisplit systems added yet.</div>`}`;
     } else if (setup.tab === "rooms") {
@@ -1684,7 +1810,7 @@ class ClimateControlCenter extends HTMLElement {
   _render() {
     if (!this._config || !this._hass) return;
     const scheduleExit = this._scheduleExit ? `<div class="schedule-confirm-overlay"><section class="schedule-confirm" role="dialog" aria-modal="true" aria-labelledby="schedule-confirm-title" aria-describedby="schedule-confirm-text"><h3 id="schedule-confirm-title">Unsaved schedule changes</h3><p id="schedule-confirm-text">Discard your changes and leave the editor?</p><div class="schedule-actions"><button class="schedule-secondary" data-action="schedule-keep-editing">Keep editing</button><button class="primary" data-action="schedule-discard-leave">Discard changes</button></div></section></div>` : "";
-    const markup = `<style>${ClimateControlCenter.styles}</style><ha-card><div class="shell">${this._header()}<nav>${[["home", "Home"], ["rooms", "Areas"], ["schedules", "Schedules"], ["history", "History"]].map(([key, label]) => `<button data-action="tab" data-tab="${key}" class="${this._tab === key ? "active" : ""}" ${this._tab === key ? 'aria-current="page"' : ""}>${label}</button>`).join("")}</nav>${this._error ? `<div class="error" role="alert">${ccEscape(this._error)} <button data-action="dismiss" aria-label="Dismiss error">×</button></div>` : ""}<div class="content">${this._tab === "home" ? this._homeView() : this._tab === "rooms" ? this._roomsView() : this._tab === "schedules" ? this._scheduleView() : this._historyView()}</div>${this._setup ? this._setupView() : ""}${scheduleExit}${this._overrideDialog()}</div></ha-card>`;
+    const markup = `<style>${ClimateControlCenter.styles}</style><ha-card${this._isEmbeddedInYad() ? "" : ' class="standard-dashboard"'}><div class="shell">${this._header()}<nav>${[["home", "Home"], ["rooms", "Areas"], ["schedules", "Schedules"], ["history", "History"]].map(([key, label]) => `<button data-action="tab" data-tab="${key}" class="${this._tab === key ? "active" : ""}" ${this._tab === key ? 'aria-current="page"' : ""}>${label}</button>`).join("")}</nav>${this._error ? `<div class="error" role="alert">${ccEscape(this._error)} <button data-action="dismiss" aria-label="Dismiss error">×</button></div>` : ""}<div class="content">${this._tab === "home" ? this._homeView() : this._tab === "rooms" ? this._roomsView() : this._tab === "schedules" ? this._scheduleView() : this._historyView()}</div>${this._setup ? this._setupView() : ""}${scheduleExit}${this._overrideDialog()}</div></ha-card>`;
     if (this.shadowRoot.childNodes?.length === 2) {
       const template = document.createElement("template");
       template.innerHTML = markup;
@@ -2080,6 +2206,9 @@ class ClimateControlCenter extends HTMLElement {
 
 ClimateControlCenter.styles = `
   .override-dialog label{display:grid;grid-template-columns:1fr auto;align-items:center;gap:8px;margin:12px 0;font-weight:700}.override-dialog input[type=range]{grid-column:1 / -1;width:100%;height:44px;accent-color:var(--h-accent,#d4774f)}.override-dialog input[type=time]{max-width:140px;padding:8px;border:1px solid var(--h-border,#e9e1d8);border-radius:8px;background:var(--h-surface,#fff);color:inherit}
+  ha-card.standard-dashboard{--h-surface:var(--ha-card-background,var(--card-background-color,var(--primary-background-color,#fff)));--h-surface-2:var(--secondary-background-color,var(--h-surface));--h-text:var(--primary-text-color,#212121);--h-muted:var(--secondary-text-color,#727272);--h-border:var(--divider-color,#e0e0e0);--h-accent:var(--primary-color,#03a9f4);--h-accent-soft:var(--secondary-background-color,var(--h-surface));--h-on-accent:var(--text-primary-color,#fff);color:var(--h-text)}
+  .standard-dashboard .home-equipment,.standard-dashboard .home-equipment--off{color:var(--h-text)}.standard-dashboard .stat-icon{background:var(--h-surface);color:var(--h-text)}.standard-dashboard .boost.active{color:var(--h-on-accent)}.standard-dashboard a{color:var(--h-accent)}.standard-dashboard .preview-device{--h-muted:currentColor}
+  .standard-dashboard nav{overflow-x:auto;flex-shrink:0}.standard-dashboard nav button{flex:none}
   :host{container-type:inline-size}
   :host{display:block;height:100%;min-height:0;color:var(--h-text,var(--primary-text-color,#2f2a25));font-family:var(--h-font,system-ui,sans-serif)}*{box-sizing:border-box}ha-card{height:100%;min-height:650px;background:var(--h-surface,var(--ha-card-background,#fffcf7));color:inherit;overflow:hidden}.shell{height:100%;min-height:650px;display:flex;flex-direction:column;padding:clamp(18px,2.4vw,36px);gap:18px}button,input,select{font:inherit}button{cursor:pointer;color:inherit}button:disabled{opacity:.45;cursor:not-allowed}button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--h-accent,#d4774f);outline-offset:2px}h1,h2,h3,p{margin:0}h1{font-size:clamp(28px,3vw,44px);letter-spacing:-.05em;line-height:1.1}h1 span{color:var(--h-accent,#d4774f)}h2{font-size:28px;letter-spacing:-.04em}p{color:var(--h-muted,#8c8278);font-size:14px;line-height:1.5}header{display:flex;justify-content:space-between;align-items:center;gap:16px}header p{margin-top:5px}.eyebrow{font-size:10px;font-weight:800;letter-spacing:.14em;color:var(--h-muted,#8c8278)}.brand{color:var(--h-accent,#d4774f);margin-bottom:8px}.header-pills{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end}.pill{border:1px solid var(--h-border,#e9e1d8);border-radius:99px;background:transparent;padding:9px 13px;font-size:12px;font-weight:700}.pill i,.summary i,.status i{display:inline-block;width:7px;height:7px;border-radius:50%;background:#c9c1b8;margin-right:6px}.pill i.on,.summary i.on{background:var(--h-sage,#6f9273)}.summary{display:grid;grid-template-columns:repeat(4,1fr);background:var(--h-surface-2,#f4eee8);border-radius:16px;padding:15px 20px;gap:12px}.summary div{border-right:1px solid var(--h-border,#ded8d0);display:grid;gap:5px}.summary div:last-child{border:0}.summary span{font-size:10px;letter-spacing:.1em;color:var(--h-muted,#8c8278);font-weight:800}.summary b{font-size:15px;text-transform:capitalize}nav{display:flex;border-bottom:1px solid var(--h-border,#e9e1d8);gap:28px}nav button{background:none;border:0;border-bottom:2px solid transparent;padding:8px 0 12px;color:var(--h-muted,#8c8278);font-weight:700}nav button.active{border-color:var(--h-accent,#d4774f);color:var(--h-text,#2f2a25)}.content{flex:1;min-height:0;overflow:auto}.workspace{height:100%;min-height:0;display:grid;grid-template-columns:minmax(210px, .7fr) minmax(0,2fr);gap:28px}.workspace aside{min-height:0;display:flex;flex-direction:column}.section-title{font-size:14px;font-weight:800;display:flex;justify-content:space-between;align-items:center;margin-bottom:12px}.section-title span{font-size:11px;color:var(--h-muted,#8c8278);font-weight:600}.room-list{overflow:auto;min-height:0}.room{width:100%;display:flex;align-items:center;text-align:left;gap:11px;padding:10px;border:0;background:transparent;border-radius:13px}.room.selected{background:var(--h-accent-soft,#f9e9df)}.room-icon{display:grid;place-items:center;width:34px;height:34px;border-radius:10px;background:var(--h-surface-2,#f4eee8);color:var(--h-accent,#d4774f);flex:none}.room-label{flex:1;display:grid;gap:3px;min-width:0}.room-label b{font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.room-label small{font-size:11px;color:var(--h-muted,#8c8278)}.room strong{font-size:14px}main{overflow:auto;min-width:0}.section-top{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;margin-bottom:20px}.section-top h2{margin:6px 0}.room-temp{font-size:34px;font-weight:800;letter-spacing:-.06em;text-align:right}.room-temp small{display:block;font-size:9px;letter-spacing:.08em;color:var(--h-muted,#8c8278)}.device-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px}.device{border:1px solid var(--h-border,#e9e1d8);border-radius:20px;padding:20px;background:var(--h-surface-2,#f8f4ef)}.device-top,.target{display:flex;justify-content:space-between;align-items:center}.status{font-size:13px;font-weight:700;margin-top:8px;text-transform:capitalize}.heat .status i{background:var(--h-accent,#d4774f)}.cool .status i{background:var(--h-sky,#5f8fb4)}.icon-btn{background:transparent;border:0;font-size:23px;color:var(--h-muted,#8c8278)}.target{margin:24px 0}.target>div:first-child{display:grid;gap:4px}.muted{color:var(--h-muted,#8c8278);font-size:12px}.target strong{font-size:35px;letter-spacing:-.06em}.stepper{display:flex;gap:6px}.stepper button,.day button{width:38px;height:38px;border:1px solid var(--h-border,#e9e1d8);background:var(--h-surface,#fff);border-radius:12px;font-size:20px}.boost{width:100%;border:0;border-radius:12px;text-align:left;padding:12px;background:var(--h-accent-soft,#f9e9df);font-weight:800;color:var(--h-accent,#d4774f)}.boost.active{background:var(--h-accent,#d4774f);color:white}.boost span{float:right;font-weight:500;font-size:11px}.details{margin-top:24px}.entity{display:flex;justify-content:space-between;width:100%;gap:8px;border:0;border-bottom:1px solid var(--h-border,#e9e1d8);background:transparent;padding:10px 0;text-align:left;font-size:12px}.entity span{color:var(--h-muted,#8c8278)}.entity b{font-weight:700}.panel{height:100%;overflow:auto}.segmented{display:inline-flex;background:var(--h-surface-2,#f4eee8);padding:4px;border-radius:12px;gap:4px}.segmented button{padding:10px 15px;border:0;border-radius:9px;background:transparent;font-weight:700}.segmented .selected{background:var(--h-surface,#fff);box-shadow:0 2px 6px #0001}.schedule-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:20px 0}.schedule-head b{font-size:16px}.primary{background:var(--h-accent,#d4774f);color:var(--h-on-accent,#fff);border:0;border-radius:12px;padding:11px 16px;font-weight:800;white-space:nowrap}.days{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:10px}.day{background:var(--h-surface-2,#f4eee8);border-radius:14px;padding:12px}.day>div:first-child{display:flex;justify-content:space-between;align-items:center;text-transform:capitalize;margin-bottom:8px}.day button{width:30px;height:30px}.blocks small,.note{color:var(--h-muted,#8c8278);font-size:11px}.block{display:flex;align-items:center;gap:4px;margin:4px 0}.block input{width:calc((100% - 48px)/2);min-width:0;border:1px solid var(--h-border,#e9e1d8);border-radius:8px;padding:5px;background:var(--h-surface,#fff);color:inherit;font-size:12px}.block span{font-size:10px}.block button{border:0;background:transparent;width:22px;font-size:18px}.note{margin-top:16px}.empty{min-height:180px;display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;color:var(--h-muted,#8c8278);gap:7px}.history-select{display:flex;gap:12px;flex-wrap:wrap}.history-select label{display:grid;gap:5px;font-size:11px;color:var(--h-muted,#8c8278);font-weight:700}.history-select select{background:var(--h-surface-2,#f4eee8);color:inherit;border:1px solid var(--h-border,#e9e1d8);border-radius:10px;padding:10px;min-width:180px}.history-card{margin-top:18px;background:var(--h-surface-2,#f4eee8);padding:25px;border-radius:18px}.history-card h3{margin:8px 0 25px}.timeline{height:44px;background:repeating-linear-gradient(45deg,transparent,transparent 4px,#8882 4px,#8882 8px);position:relative;border-radius:9px;overflow:hidden}.segment{position:absolute;height:100%}.hot{background:var(--h-accent,#d4774f)}.cold{background:var(--h-sky,#5f8fb4)}.idle{background:var(--h-sage,#6f9273)}.unknown{background:#aaa}.time-labels,.legend{display:flex;justify-content:space-between;gap:8px;color:var(--h-muted,#8c8278);font-size:11px;margin-top:8px}.legend{justify-content:flex-start;flex-wrap:wrap;gap:16px;margin-top:22px}.legend i{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:5px}.error{display:flex;justify-content:space-between;background:#a8323220;color:var(--error-color,#a83232);padding:10px 14px;border-radius:10px;font-size:13px}.error button{border:0;background:none;color:inherit;font-size:18px}
   .room-list{display:flex;flex-direction:column;flex:1}.room{flex:1;min-height:54px}.workspace main{display:flex;flex-direction:column}.device-grid{flex:1}.device{display:flex;flex-direction:column}.device .target{margin:auto 0}.device .boost{margin-top:12px}.details{flex:1;display:flex;flex-direction:column}.details .entity{flex:1}
@@ -2107,7 +2236,7 @@ ClimateControlCenter.styles = `
   @media (orientation:portrait){@container (min-width:761px){.home-page{display:flex;flex-direction:column}.home-scene{grid-template-columns:repeat(2,minmax(0,1fr));flex:1 0 auto}.house-stage{grid-column:1 / -1;grid-row:1}.house-stage svg{max-height:650px}.home-stats{grid-row:2;grid-template-columns:repeat(2,minmax(0,1fr))}.home-areas{display:flex;flex:1 0 auto;flex-direction:column}.home-area-grid{flex:1;grid-auto-rows:minmax(62px,1fr)}}}
   @container (max-width:760px){.home-intro{align-items:flex-start;flex-direction:column}.home-scene{grid-template-columns:1fr;gap:10px}.house-stage{order:-1;min-height:200px}.house-stage svg{max-height:270px}.home-stats{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.home-stat{min-height:105px;padding:12px}.home-stat strong{font-size:16px}.home-area-grid{grid-template-columns:repeat(auto-fit,minmax(min(100%,155px),1fr))}}
   .flow-underlay,.flow-line{fill:none;stroke-linecap:round;stroke-linejoin:round}.flow-underlay{stroke:#fffaf0;stroke-width:9;opacity:.8}.flow-line{stroke:var(--flow-color);stroke-width:4;stroke-dasharray:10 8}.flow-line.active{animation:cc-flow 1.8s linear infinite,cc-pulse 2.4s ease-in-out infinite}.flow-label{font-size:10px;letter-spacing:1px;font-weight:800;fill:#8c8278}.house-stage .flow-label{font-family:inherit}
-  .flow-count rect{fill:var(--h-surface,#fffcf7);stroke:var(--h-border,#e9e1d8);stroke-width:1.5}.flow-count text{font-family:inherit}.flow-count-name{font-size:9px;letter-spacing:.7px;font-weight:800;fill:var(--h-muted,#8c8278)}.flow-count-value{font-size:15px;font-weight:800;fill:var(--h-accent,#b65d36)}
+  .flow-count>rect{fill:var(--h-surface,#fffcf7);stroke:var(--h-border,#e9e1d8);stroke-width:1.5}.flow-count-icon{color:var(--h-text,#2f2a25)}.flow-count text{font-family:inherit}.flow-count-name{font-size:9px;letter-spacing:.7px;font-weight:800;fill:var(--h-muted,#8c8278)}.flow-count-value{font-size:13px;font-weight:800;fill:var(--h-accent,#b65d36)}
   .flow-guide{text-align:center;font-size:11px;margin:-12px 0 16px}
   @keyframes cc-flow{to{stroke-dashoffset:-36}}@keyframes cc-pulse{50%{opacity:.55}}@media (prefers-reduced-motion:reduce){.flow-line.active{animation:none}}
   .graph-scale{position:relative;display:block;flex:0 0 40px;padding:0;text-align:right;font-variant-numeric:tabular-nums}.graph-scale span{position:absolute;right:0;transform:translateY(-50%)}.graph-times{margin-left:46px}.graph-key .room-line{background:linear-gradient(90deg,#d19d6b,#b84631)}.chart-comparison{font-size:10px;line-height:1.35;color:var(--h-muted,#8c8278);margin-bottom:3px}
@@ -2141,6 +2270,68 @@ ClimateControlCenter.styles = `
   @container (max-width:700px){.setup-areas{grid-template-columns:1fr}.setup-area-list{flex-direction:row;overflow:auto}.setup-grid{grid-template-columns:1fr}.setup-section-head{align-items:flex-start;flex-wrap:wrap}}
   .setup-automation{display:flex;align-items:flex-start;gap:12px;min-height:54px;padding:12px;border:1px solid var(--h-border,#e9e1d8);border-radius:12px;background:var(--h-surface,#fff);cursor:pointer}.setup-automation input{flex:none;width:20px;height:20px;margin:2px 0;accent-color:var(--h-accent,#b65d36)}.setup-automation span{display:flex;flex-direction:column;gap:4px;min-width:0;overflow-wrap:anywhere}.setup-automation strong{font-size:13px}.setup-automation small{color:var(--h-muted,#8c8278);font-size:12px}
   .setup-automation .automation-status{font-weight:800}.setup-automation .automation-status span{display:inline}.setup-automation .automation-status--on{color:var(--success-color,#357345)}.setup-automation .automation-status--off{color:var(--h-muted,#71665c)}.setup-automation .automation-status--unknown{color:var(--error-color,#a83232)}
+  .house-stage{isolation:isolate;overflow:hidden;background:#d9e2e2;transition:background 1.2s ease}
+  .house-stage::before,.house-stage::after{content:"";position:absolute;inset:0;pointer-events:none}
+  .house-stage::before{z-index:0;background:linear-gradient(180deg,#8296a3 0%,#c6c8c0 65%,#d4c4ae 100%);transition:background 1.2s ease}
+  .house-stage::after{z-index:2;opacity:0;pointer-events:none}
+  .house-stage svg{position:relative;z-index:1;filter:drop-shadow(0 10px 12px #2432381a)}
+  .house-condition{position:absolute;z-index:3;top:10px;left:50%;transform:translateX(-50%);padding:6px 11px;border:1px solid #ffffff55;border-radius:99px;background:#25323a45;color:#fff;font-size:9px;font-weight:800;letter-spacing:.1em;text-transform:uppercase;white-space:nowrap;backdrop-filter:blur(8px)}
+  .house-stage .sky-sun-halo{fill:#fff0bd;opacity:.22}.house-stage .sky-sun{fill:#f4d28d;opacity:.48}.house-stage .sky-moon{fill:#f0e5bd;opacity:0;transition:opacity 1s ease}
+  .house-stage .sky-stars{opacity:0;transition:opacity 1s ease}.house-stage .sky-cloud{fill:#edf0eb;opacity:0;transition:opacity 1s ease}
+  .house-stage[data-time-of-day="dawn"]::before{background:linear-gradient(180deg,#67788d 0%,#ce9e8d 55%,#e0c3a5 100%)}
+  .house-stage[data-time-of-day="morning"]::before{background:linear-gradient(180deg,#8fb3c1 0%,#d8e1d9 68%,#d5c6ae 100%)}
+  .house-stage[data-time-of-day="lunchtime"]::before{background:linear-gradient(180deg,#78a9c1 0%,#d8e7e6 70%,#d1c5ae 100%)}
+  .house-stage[data-time-of-day="afternoon"]::before{background:linear-gradient(180deg,#8ba8b5 0%,#d6ded8 68%,#d5c4aa 100%)}
+  .house-stage[data-time-of-day="evening"]::before{background:linear-gradient(180deg,#717d8c 0%,#d4a080 65%,#d8b99a 100%)}
+  .house-stage[data-time-of-day="dusk"]::before{background:linear-gradient(180deg,#34485f 0%,#756c7b 58%,#c18a78 100%)}
+  .house-stage[data-time-of-day="night"]::before{background:linear-gradient(180deg,#111b31 0%,#25344c 68%,#48515a 100%)}
+  .house-stage[data-time-of-day="night"] .sky-stars,.house-stage[data-time-of-day="night"] .sky-moon{opacity:0}
+  .house-stage[data-time-of-day="night"] .sky-sun,.house-stage[data-time-of-day="night"] .sky-sun-halo{opacity:0}
+  .house-stage[data-time-of-day="dusk"] .sky-sun,.house-stage[data-time-of-day="evening"] .sky-sun{fill:#f2b780}
+  .house-stage[data-time-of-day="dusk"] .house-window,.house-stage[data-time-of-day="evening"] .house-window,.house-stage[data-time-of-day="night"] .house-window{fill:#d6b77d}
+  .house-stage[data-time-of-day="dusk"] .landscaping,.house-stage[data-time-of-day="night"] .landscaping{filter:brightness(.72) saturate(.8)}
+  .house-stage[data-time-of-day="night"]::before{background-image:linear-gradient(180deg,#111b31 0%,#25344c 68%,#48515a 100%)}
+  .house-stage[data-time-of-day="night"] .house-ground{fill:#46534b}
+  .house-stage[data-time-of-day="night"] .house-lawn{fill:#596759}
+  .house-stage[data-time-of-day="night"] .house-roof-back{fill:#55514c}
+  .house-stage[data-time-of-day="night"] .house-roof-front{fill:#45423f}
+  .house-stage[data-time-of-day="night"] .house-facade{fill:#b8afa3}
+  .house-stage[data-time-of-day="night"] .house-side{fill:#918a80}
+  .house-stage[data-time-of-day="night"] .house-window{fill:#e2bb77}
+  .house-stage[data-time-of-day="night"] .flow-label{fill:#e2ddd0}
+  .house-stage[data-weather="sunny"] .sky-sun-halo{opacity:.58}
+  .house-stage[data-weather="sunny"] .sky-sun{opacity:1}
+  .house-stage[data-weather="partly-cloudy"] .sky-cloud{opacity:.56}
+  .house-stage[data-weather="cloudy"] .sky-cloud,.house-stage[data-weather="rain"] .sky-cloud,.house-stage[data-weather="heavy-rain"] .sky-cloud,.house-stage[data-weather="storm"] .sky-cloud,.house-stage[data-weather="sleet"] .sky-cloud{opacity:.82}
+  .house-stage[data-weather="cloudy"] .sky-sun,.house-stage[data-weather="cloudy"] .sky-sun-halo,.house-stage[data-weather="fog"] .sky-sun,.house-stage[data-weather="fog"] .sky-sun-halo{opacity:.12}
+  .house-stage[data-weather="cloudy"] .sky-stars,.house-stage[data-weather="fog"] .sky-stars,.house-stage[data-weather="rain"] .sky-stars,.house-stage[data-weather="heavy-rain"] .sky-stars,.house-stage[data-weather="storm"] .sky-stars,.house-stage[data-weather="sleet"] .sky-stars,.house-stage[data-weather="snow"] .sky-stars,.house-stage[data-weather="hail"] .sky-stars,.house-stage[data-weather="lightning"] .sky-stars{opacity:0}
+  .house-stage[data-weather="cloudy"] .sky-moon,.house-stage[data-weather="rain"] .sky-moon,.house-stage[data-weather="heavy-rain"] .sky-moon,.house-stage[data-weather="storm"] .sky-moon,.house-stage[data-weather="sleet"] .sky-moon,.house-stage[data-weather="snow"] .sky-moon,.house-stage[data-weather="hail"] .sky-moon,.house-stage[data-weather="fog"] .sky-moon{opacity:.12}
+  .house-rain{position:absolute;inset:0;z-index:2;overflow:hidden;pointer-events:none;opacity:0}
+  .house-rain i{position:absolute;top:-12px;left:var(--rain-x);width:var(--rain-width);height:var(--rain-height);border-radius:60% 40% 50% 50% / 65% 65% 35% 35%;background:linear-gradient(145deg,#fff 0%,#dcebf0 42%,#9fbac8 100%);box-shadow:0 0 2px #dcebf088;opacity:0;clip-path:polygon(50% 0,82% 39%,100% 67%,88% 88%,69% 100%,31% 100%,12% 88%,0 67%,18% 39%);animation:none}
+  .house-stage[data-weather="rain"] .house-rain i,.house-stage[data-weather="heavy-rain"] .house-rain i,.house-stage[data-weather="storm"] .house-rain i,.house-stage[data-weather="sleet"] .house-rain i,.house-stage[data-weather="hail"] .house-rain i{animation:cc-rain-fall var(--rain-duration) linear var(--rain-delay) infinite}
+  .house-stage[data-weather="rain"] .house-rain,.house-stage[data-weather="heavy-rain"] .house-rain,.house-stage[data-weather="storm"] .house-rain,.house-stage[data-weather="sleet"] .house-rain,.house-stage[data-weather="hail"] .house-rain{opacity:1}
+  .house-stage[data-weather="heavy-rain"] .house-rain i,.house-stage[data-weather="storm"] .house-rain i{animation-duration:calc(var(--rain-duration) * .7);filter:brightness(1.12)}
+  .house-stage[data-weather="hail"] .house-rain i{border-radius:50%;background:radial-gradient(circle at 35% 30%,#fff,#d5e6ee 65%,#a6bdc9);box-shadow:0 0 3px #dcebf0cc;clip-path:none}
+  .house-stage[data-weather="snow"]::after,.house-stage[data-weather="sleet"]::after{opacity:.64;background-image:radial-gradient(circle,#fff 0 1.5px,transparent 2.4px),radial-gradient(circle,#fff 0 1px,transparent 2px);background-size:38px 44px,57px 63px;background-position:4px 2px,19px 26px;animation:cc-snow 8s linear infinite}
+  .house-stage[data-weather="fog"]::after{opacity:.74;background:linear-gradient(180deg,transparent 20%,#e5e9e7b5 48%,#e5e9e778 58%,transparent 80%);filter:blur(10px);animation:cc-fog 12s ease-in-out infinite alternate}
+  .house-stage[data-weather="windy"]::after{opacity:.36;background:repeating-linear-gradient(0deg,transparent 0 26px,#f2f3e699 27px 28px,transparent 29px 52px);animation:cc-wind 5s ease-in-out infinite alternate}
+  .house-stage[data-weather="lightning"]::after{opacity:.22;animation:cc-lightning 8s steps(1,end) infinite}
+  .house-stage[data-weather="storm"]::after{animation:cc-lightning 8s steps(1,end) infinite}
+  .house-stage[data-weather="cloudy"]::before,.house-stage[data-weather="rain"]::before,.house-stage[data-weather="heavy-rain"]::before,.house-stage[data-weather="sleet"]::before,.house-stage[data-weather="storm"]::before,.house-stage[data-weather="lightning"]::before{background-image:linear-gradient(180deg,#697b8c 0%,#98a5aa 68%,#b5aea2 100%)}
+  .house-stage[data-weather="fog"]::before{background-image:linear-gradient(180deg,#aebbb8 0%,#d0d3ca 72%,#c4bcae 100%)}
+  .house-stage[data-time-of-day="night"]::before{background-image:linear-gradient(180deg,#111b31 0%,#25344c 68%,#48515a 100%)}
+  .house-stage[data-weather="clear-night"] .sky-stars{opacity:1}
+  .house-stage[data-weather="clear-night"] .sky-moon{opacity:1}
+  .house-stage[data-time-of-day="night"][data-weather="partly-cloudy"] .sky-stars{opacity:.35}
+  .house-stage[data-time-of-day="night"][data-weather="partly-cloudy"] .sky-moon{opacity:.7}
+  .house-stage[data-weather="exceptional"]::after{opacity:.28;background:radial-gradient(ellipse at 50% 20%,#c8b3c9,transparent 70%)}
+  .house-badge,.house-condition{z-index:3}
+  @keyframes cc-rain-fall{0%{top:-12px;opacity:0;transform:translateX(0) rotate(18deg)}8%{opacity:var(--rain-opacity)}88%{opacity:var(--rain-opacity)}100%{top:calc(100% + 12px);opacity:0;transform:translateX(var(--rain-drift)) rotate(18deg)}}
+  @keyframes cc-snow{to{background-position:34px 180px,-22px 240px}}
+  @keyframes cc-fog{to{transform:translateX(12px) scale(1.05);opacity:.48}}
+  @keyframes cc-wind{to{background-position:48px 0}}
+  @keyframes cc-lightning{0%,94%,97%,100%{background-color:transparent}95%,96%{background-color:#f4f4e733}}
+  @media (prefers-reduced-motion:reduce){.house-stage,.house-stage::before,.house-stage::after,.house-rain i{animation:none!important;transition:none!important}}
 `;
 
 if (!customElements.get("climate-control-center")) customElements.define("climate-control-center", ClimateControlCenter);

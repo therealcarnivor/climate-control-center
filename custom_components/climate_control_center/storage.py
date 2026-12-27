@@ -2,9 +2,11 @@
 
 import asyncio
 from copy import deepcopy
+from datetime import date
 from math import isfinite
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from homeassistant.core import CoreState, HomeAssistant, valid_entity_id
 from homeassistant.helpers.storage import Store
@@ -242,6 +244,7 @@ class HandoverStore:
                                 {"mode", "schedule", "at", "boot", "until"},
                                 {"mode", "schedule", "at", "boot", "behavior"},
                                 {"mode", "schedule", "at", "boot", "until", "behavior"},
+                                {"mode", "schedule", "at", "boot", "resume_after", "resume_timezone"},
                             )
                             if key == "manual_modes" else ({"mode", "schedule", "at"},)
                         )
@@ -262,6 +265,21 @@ class HandoverStore:
                         or ("behavior" in mode and mode["behavior"] != "hold")
                     ):
                         raise ValueError("Invalid outside mode change")
+                    if key == "manual_modes" and "resume_after" in mode:
+                        if (
+                            mode["mode"] != "off"
+                            or not isinstance(mode["resume_after"], str)
+                            or not isinstance(mode["resume_timezone"], str)
+                        ):
+                            raise ValueError("Invalid outside mode change")
+                        try:
+                            if date.fromisoformat(mode["resume_after"]).isoformat() != mode["resume_after"]:
+                                raise ValueError("Invalid outside mode change")
+                            zone = ZoneInfo(mode["resume_timezone"])
+                            if date.fromisoformat(mode["resume_after"]) <= at.astimezone(zone).date():
+                                raise ValueError("Invalid outside mode change")
+                        except (ValueError, ZoneInfoNotFoundError) as err:
+                            raise ValueError("Invalid outside mode change") from err
         return deepcopy(data)
 
     async def async_load(self) -> dict[str, Any]:

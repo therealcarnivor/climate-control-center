@@ -3,12 +3,14 @@
 import asyncio
 import tempfile
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from functools import wraps
 from unittest.mock import AsyncMock, Mock, patch
 from zoneinfo import ZoneInfo
 
-from homeassistant.core import Context, Event, HomeAssistant, SupportsResponse, callback, is_callback
+from homeassistant.core import (
+    Context, Event, HomeAssistant, State, SupportsResponse, callback, is_callback,
+)
 
 from custom_components.climate_control_center import async_setup, async_setup_entry, async_unload_entry
 from custom_components.climate_control_center.planner import Action
@@ -181,7 +183,7 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.controller.pending_targets)
         self.assertEqual(float(self.hass.states.get("input_number.ac_target").state), 21.5)
 
-    async def test_physical_radiator_adjustments_update_and_retain_target_helper(self):
+    async def test_physical_radiator_adjustments_update_target_only_while_active(self):
         @callback
         def set_value(call):
             self.hass.states.async_set(call.data["entity_id"], str(call.data["value"]), context=call.context)
@@ -189,22 +191,32 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         self.hass.services.async_register("input_number", "set_value", set_value)
         await self.controller.async_activate(LEGACY)
         await self.hass.async_block_till_done()
-        for schedule, value in (("on", 19), ("off", 17)):
-            self.hass.states.async_set("schedule.heat", schedule)
-            await self.hass.async_block_till_done()
-            state = self.hass.states.get("climate.room")
-            self.hass.states.async_set(
-                state.entity_id, state.state, {**state.attributes, "temperature": value},
-            )
-            await self.hass.async_block_till_done()
-            self.assertFalse(self.controller.external_review_required)
-            self.assertFalse(self.controller.pending_targets)
-            self.assertEqual(float(self.hass.states.get("input_number.target").state), value)
-        self.assertEqual(self.hass.states.get("climate.room").state, "off")
+        self.hass.states.async_set(
+            "climate.room", "heat", {"temperature": 18, "hvac_action": "heating"},
+        )
+        await self.hass.async_block_till_done()
+        self.hass.states.async_set(
+            "climate.room", "heat", {"temperature": 19, "hvac_action": "heating"},
+        )
+        await self.hass.async_block_till_done()
+        self.assertFalse(self.controller.external_review_required)
+        self.assertFalse(self.controller.pending_targets)
+        self.assertEqual(float(self.hass.states.get("input_number.target").state), 19)
+
+        self.hass.states.async_set(
+            "climate.room", "off", {"temperature": 7, "hvac_action": "off"},
+        )
+        await self.hass.async_block_till_done()
+        self.assertFalse(self.controller.external_review_required)
+        self.assertFalse(self.controller.pending_targets)
+        self.assertEqual(float(self.hass.states.get("input_number.target").state), 19)
+
+        self.hass.states.async_set("schedule.heat", "off")
+        await self.hass.async_block_till_done()
         self.hass.states.async_set("schedule.heat", "on")
         await self.hass.async_block_till_done()
-        self.assertEqual(float(self.hass.states.get("input_number.target").state), 17)
-        self.assertEqual(self.hass.states.get("climate.room").attributes["temperature"], 17)
+        self.assertEqual(float(self.hass.states.get("input_number.target").state), 19)
+        self.assertEqual(self.hass.states.get("climate.room").attributes["temperature"], 19)
 
     async def test_radiator_helper_state_change_is_ingested_without_service_call(self):
         await self.controller.async_activate(LEGACY)
@@ -1760,7 +1772,7 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "external control command requires review"):
             await self.controller.async_activate(LEGACY)
 
-    async def test_direct_radiator_off_is_held_then_expires_on_schedule_boundary(self):
+    async def test_direct_radiator_off_waits_for_next_day_schedule_on(self):
         await self.controller.async_activate(LEGACY)
         await self.hass.async_block_till_done()
         await self.hass.services.async_call(
@@ -1771,12 +1783,49 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.controller.external_review_required)
         self.assertFalse(self.controller.pending_modes)
         self.assertEqual(self.hass.states.get("climate.room").state, "off")
+        manual = self.controller.manual_modes["climate.room"]
+        zone = ZoneInfo(self.hass.config.time_zone)
+        expected_resume_date = (
+            datetime.fromisoformat(manual["at"]).astimezone(zone).date() + timedelta(days=1)
+        ).isoformat()
+        self.assertEqual(manual["resume_after"], expected_resume_date)
         self.hass.states.async_set("schedule.heat", "off")
         await self.hass.async_block_till_done()
         self.assertEqual(self.hass.states.get("climate.room").state, "off")
-        self.assertNotIn("manual_modes", await self.runtime.handover.async_snapshot())
         self.hass.states.async_set("schedule.heat", "on")
         await self.hass.async_block_till_done()
+        self.assertIn("climate.room", self.controller.manual_modes)
+        self.assertEqual(self.hass.states.get("climate.room").state, "off")
+
+        next_day_on = datetime.combine(
+            date.fromisoformat(expected_resume_date), datetime.min.time(), tzinfo=zone,
+        ) + timedelta(hours=6)
+        next_day_off = next_day_on - timedelta(minutes=30)
+        event = Mock(
+            data={
+                "entity_id": "schedule.heat",
+                "old_state": State("schedule.heat", "on", last_changed=next_day_off - timedelta(minutes=1)),
+                "new_state": State("schedule.heat", "off", last_changed=next_day_off),
+            },
+            time_fired=next_day_off,
+            context=Context(),
+        )
+        self.controller._state_changed(event)
+        await self.hass.async_block_till_done()
+        self.assertIn("climate.room", self.controller.manual_modes)
+
+        event = Mock(
+            data={
+                "entity_id": "schedule.heat",
+                "old_state": State("schedule.heat", "off", last_changed=next_day_on - timedelta(minutes=1)),
+                "new_state": State("schedule.heat", "on", last_changed=next_day_on),
+            },
+            time_fired=next_day_on,
+            context=Context(),
+        )
+        self.controller._state_changed(event)
+        await self.hass.async_block_till_done()
+        self.assertNotIn("climate.room", self.controller.manual_modes)
         self.assertEqual(self.hass.states.get("climate.room").state, "heat")
 
     async def test_direct_radiator_heat_outside_schedule_drives_boiler_after_review(self):
@@ -2004,6 +2053,23 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         await self.controller.async_resume_after_mode_review()
         await self.hass.async_block_till_done()
         self.assertEqual(self.hass.states.get("climate.room").state, "heat")
+
+    async def test_explicit_mode_request_is_not_global_review_when_schedule_unavailable(self):
+        await self.controller.async_activate(LEGACY)
+        await self.hass.async_block_till_done()
+        self.hass.states.async_set("schedule.heat", "unavailable")
+        await self.hass.async_block_till_done()
+
+        await self.hass.services.async_call(
+            "climate", "set_hvac_mode",
+            {"entity_id": "climate.room", "hvac_mode": "off"},
+            context=Context(user_id="user"), blocking=True,
+        )
+        await self.hass.async_block_till_done()
+
+        self.assertFalse(self.controller.external_review_required)
+        self.assertEqual(self.controller.pending_modes["climate.room"]["mode"], "off")
+        self.assertEqual(self.hass.states.get("climate.room").state, "off")
 
     async def test_external_multi_target_command_remains_paused_after_all_states_report(self):
         await self.controller.async_activate(LEGACY)

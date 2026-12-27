@@ -208,7 +208,10 @@ def build_plan(
             if schedule is None or schedule.state not in ("on", "off"):
                 plan.issues.append(f"{entity_id}: manual mode schedule is unavailable")
                 continue
-            if "until" in manual or schedule.last_changed < datetime.fromisoformat(manual["at"]):
+            if (
+                "until" in manual or "resume_after" in manual
+                or schedule.last_changed < datetime.fromisoformat(manual["at"])
+            ):
                 active_manual[entity_id] = "hold" if manual.get("behavior") == "hold" else manual["mode"]
 
     occupied = _boolean_state(states, configuration.get("occupancy"), plan)
@@ -358,7 +361,10 @@ def build_plan(
                     override = _state(states, room.get("override"))
                     if (
                         override is not None and override.state == "on"
-                        and "until" not in (manual_modes or {}).get(room["ac"], {})
+                        and not any(
+                            key in (manual_modes or {}).get(room["ac"], {})
+                            for key in ("until", "resume_after")
+                        )
                     ):
                         plan.actions.append(Action(override.entity_id, "turn_off"))
                 if key not in group_modes:

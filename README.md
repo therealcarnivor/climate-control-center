@@ -35,6 +35,8 @@ of truth.
 - **Home and area views:** View temperature averages, equipment activity, area
   shortcuts, and configured radiator/AC status. Tile colours and LEDs summarize
   activity and control state, including manual modes, boosts, and schedule pauses.
+  The house scene follows Home Assistant's time zone from dawn through night and
+  reflects conditions from the configured weather fallback entity.
 - **Area cards:** Open a room to see temperature, radiator and AC state, targets,
   boosts, and entity more-info views. Area pictures come from matching
   Home Assistant areas or an optional `area_id`.
@@ -327,9 +329,22 @@ off a device; boosts and safety rules can still act.
 
 AC target-temperature changes do not automatically create a manual override.
 Confirmed direct targets are copied to the target helper and normal scheduled
-control continues. AC mode changes can establish a manual override. An active
-override can have a one-time stop time, shown in the area card, or remain until
-the next schedule boundary.
+control continues. AC mode changes can establish a manual override. A timed
+override can have a one-time stop time, shown in the area card. An outside
+request to turn a radiator or AC off remains in effect through later schedule
+periods that day and resumes at the first scheduled on transition on the
+following local day.
+
+### Home Assistant sections
+
+In a Sections dashboard, the card fills the section width by default. Change the
+section width in **Section configuration → Appearance**, and use the card's
+**Layout** tab to adjust its size. Home Assistant may use a narrower layout on
+smaller screens. Existing card layout settings override the default; select
+**Full width card** in the card's Layout tab if it does not fill the section.
+The card's entity settings remain in **Setup**.
+Outside YAD, the card uses Home Assistant's active theme colors and follows its
+light, dark, or automatic mode.
 
 ### YAD embedding
 
@@ -342,7 +357,10 @@ example, using the column counts and row spans appropriate for your YAD setup:
 
 YAD's widget grid and menu use some screen space. The card scrolls if its
 assigned area is too small; increase the widget's spans for a near-full-screen
-layout. YAD's display-only mode must be off to use the controls.
+layout. YAD's display-only mode must be off to use the controls. **Setup →
+Shared → YAD embedding** shows whether this card instance detects YAD's card
+widget. Detection depends on YAD's widget structure and may change with future
+YAD versions; it does not change control behavior.
 
 
 ## Important limitations

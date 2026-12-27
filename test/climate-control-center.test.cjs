@@ -33,6 +33,99 @@ function click(card, dataset) {
   return card._click({ target: { closest: () => ({ dataset, disabled: false }) } });
 }
 
+test("header displays occupancy without a control or boiler indicator", () => {
+  const card = makeCard();
+  const occupancy = card._config.occupancy;
+  for (const [state, label, indicator] of [["on", "Home", "on"], ["off", "off", ""], ["unavailable", "unavailable", ""]]) {
+    card._hass.states[occupancy] = { state, attributes: {} };
+    const header = card._header().split("</header>")[0];
+    assert.match(header, new RegExp(`<span class="pill"><i class="${indicator}"></i> ${label}</span>`));
+    assert.doesNotMatch(header, /data-action="more"|Boiler/);
+    assert.match(header, /<button class="pill setup-open" data-action="setup-open">/);
+  }
+});
+
+test("home scene follows Home Assistant time zone across all day periods", () => {
+  const card = makeCard();
+  card._hass.config = { time_zone: "UTC" };
+  const periods = [
+    ["2026-06-26T05:00:00Z", "dawn"],
+    ["2026-06-26T07:00:00Z", "morning"],
+    ["2026-06-26T11:00:00Z", "lunchtime"],
+    ["2026-06-26T14:00:00Z", "afternoon"],
+    ["2026-06-26T17:00:00Z", "evening"],
+    ["2026-06-26T19:00:00Z", "dusk"],
+    ["2026-06-26T21:00:00Z", "night"],
+  ];
+  for (const [date, expected] of periods) {
+    assert.equal(card._homeSceneTime(new Date(date)), expected);
+  }
+  card._hass.config.time_zone = "America/Los_Angeles";
+  assert.equal(card._homeSceneTime(new Date("2026-06-26T12:00:00Z")), "dawn");
+});
+
+test("home scene maps Home Assistant weather conditions to visual effects", () => {
+  const card = makeCard();
+  card._config.weather = "weather.home";
+  const conditions = [
+    ["sunny", "sunny"],
+    ["clear-night", "clear-night"],
+    ["partlycloudy", "partly-cloudy"],
+    ["cloudy", "cloudy"],
+    ["rainy", "rain"],
+    ["pouring", "heavy-rain"],
+    ["snowy", "snow"],
+    ["snowy-rainy", "sleet"],
+    ["fog", "fog"],
+    ["lightning", "lightning"],
+    ["lightning-rainy", "storm"],
+    ["hail", "hail"],
+    ["windy", "windy"],
+    ["windy-variant", "windy"],
+    ["exceptional", "exceptional"],
+  ];
+  for (const [state, expected] of conditions) {
+    card._hass.states["weather.home"] = { state, attributes: {} };
+    assert.equal(card._homeSceneWeather(), expected);
+  }
+  card._hass.states["weather.home"] = { state: "unavailable", attributes: {} };
+  assert.equal(card._homeSceneWeather(), "none");
+  assert.match(card._homeView(), /data-weather="none"/);
+  card._hass.states["weather.home"] = { state: "pouring", attributes: {} };
+  assert.match(card._homeView(), /data-weather="heavy-rain"/);
+  assert.match(card._homeView(), /class="house-condition">[^<]* · heavy rain<\/span>/);
+});
+
+test("house rain scatters independently timed droplets across the scene", () => {
+  const card = makeCard(), rain = card._homeRainDrops();
+  const positions = [...rain.matchAll(/--rain-x:([\d.]+)%/g)].map(([, value]) => value);
+  const durations = [...rain.matchAll(/--rain-duration:([\d.]+)s/g)].map(([, value]) => value);
+  assert.equal(positions.length, 48);
+  assert.ok(new Set(positions).size > 45);
+  assert.ok(new Set(durations).size > 35);
+  assert.match(Card.styles, /animation:cc-rain-fall var\(--rain-duration\) linear var\(--rain-delay\) infinite/);
+  assert.match(Card.styles, /@keyframes cc-rain-fall/);
+});
+
+test("home scene clock updates its lighting and weather without rebuilding the card", () => {
+  const card = makeCard(), attributes = [{}, {}], caption = { textContent: "" };
+  const stage = {
+    dataset: {},
+    querySelector: () => caption,
+    querySelectorAll: () => attributes.map((item) => ({
+      setAttribute: (name, value) => { item[name] = value; },
+    })),
+  };
+  card.shadowRoot.querySelector = () => stage;
+  card._homeSceneTime = () => "dusk";
+  card._homeSceneWeather = () => "rain";
+  card._updateHomeScene();
+  assert.equal(stage.dataset.timeOfDay, "dusk");
+  assert.equal(stage.dataset.weather, "rain");
+  assert.equal(caption.textContent, "Dusk · rain");
+  assert.deepEqual(attributes.map(({ cx, cy }) => [cx, cy]), [[112, 140], [112, 140]]);
+});
+
 test("area radiator and AC cards share readable window status without hiding unavailable readings", () => {
   const card = makeCard();
   const room = {
@@ -305,14 +398,14 @@ test("configured running sensors drive radiator preview, live status and history
   let html = card._previewContext(preview, draft);
   assert.match(html, /preview-device--idle"><strong>Study · Radiator/);
   assert.match(html, /Running state:<\/b> idle/);
-  assert.match(card._homeView(), /0 heating · 1 configured/);
+  assert.match(card._homeView(), /0 heating · 1 idle · 1 configured/);
   assert.match(card._roomsView(), /♨ idle/);
   card._hass.states["sensor.running"] = { state: "heat", attributes: {} };
-  assert.match(card._homeView(), /1 heating · 1 configured/);
+  assert.match(card._homeView(), /1 heating · 0 idle · 1 configured/);
   card._hass.states["sensor.running"] = { state: "unavailable", attributes: {} };
   html = card._previewContext(preview, draft);
   assert.match(html, /preview-device--unknown"><strong>Study · Radiator/);
-  assert.match(card._homeView(), /0 heating · 1 configured · 1 unknown/);
+  assert.match(card._homeView(), /0 heating · 0 idle · 1 configured · 1 unknown/);
 
   const now = Date.now();
   card._historyWindow = { start: now - 3600000, end: now };
@@ -559,6 +652,63 @@ test("setup saves the shared configuration for the dashboard and preview", async
   assert.match(card.shadowRoot.innerHTML, /climate\.test/);
   assert.match(card.shadowRoot.innerHTML, /Example warning/);
   assert.match(card.shadowRoot.innerHTML, /existing automations/i);
+});
+
+test("shared setup detects YAD embedding for this card instance", async () => {
+  const card = makeCard();
+  card._hass.callWS = async () => ({
+    configuration: { rooms: [], systems: [] }, revision: 1,
+  });
+  const standardParent = { localName: "hui-card", parentNode: null };
+  card.parentNode = standardParent;
+  await click(card, { action: "setup-open" });
+  assert.match(card.shadowRoot.innerHTML, /YAD embedding not detected for this card/);
+  assert.ok(card.shadowRoot.innerHTML.indexOf("Shared entities") < card.shadowRoot.innerHTML.indexOf("YAD embedding"));
+
+  const widget = { localName: "yad-widget-card", parentNode: null };
+  card.parentNode = { localName: "div", parentNode: { host: widget } };
+  card.connectedCallback();
+  assert.match(card.shadowRoot.innerHTML, /YAD embedding detected for this card/);
+  assert.equal(card._setupDirty(), false);
+
+  card.parentNode = standardParent;
+  card.connectedCallback();
+  assert.match(card.shadowRoot.innerHTML, /YAD embedding not detected for this card/);
+});
+
+test("sections use the full available width and retain YAD widget sizing", () => {
+  const card = makeCard();
+  assert.equal(Card.getConfigForm().schema.length, 0);
+  assert.equal(card.getGridOptions().columns, "full");
+  assert.equal(card.getGridOptions().rows, 11);
+  assert.equal(card.getGridOptions().min_rows, 11);
+  assert.match(card.shadowRoot.innerHTML, /<ha-card class="standard-dashboard">/);
+
+  const widget = { localName: "yad-widget-card", parentNode: null };
+  card.parentNode = { localName: "div", parentNode: { host: widget } };
+  assert.deepEqual({ ...card.getGridOptions() }, {
+    columns: 12, min_columns: 6, rows: 10, min_rows: 6,
+  });
+  card.connectedCallback();
+  assert.match(card.shadowRoot.innerHTML, /<ha-card>/);
+  card.parentNode = null;
+  card.connectedCallback();
+  assert.equal(card.getGridOptions().columns, "full");
+  assert.match(card.shadowRoot.innerHTML, /<ha-card class="standard-dashboard">/);
+});
+
+test("standard dashboards use Home Assistant theme variables without changing YAD styling", () => {
+  const card = makeCard();
+  const standardStyle = Card.styles.match(/ha-card\.standard-dashboard\{([^}]+)\}/)[1];
+  assert.match(standardStyle, /--h-surface:var\(--ha-card-background,var\(--card-background-color/);
+  assert.match(standardStyle, /--h-surface-2:var\(--secondary-background-color/);
+  assert.match(standardStyle, /--h-text:var\(--primary-text-color/);
+  assert.match(standardStyle, /--h-muted:var\(--secondary-text-color/);
+  assert.match(standardStyle, /color:var\(--h-text\)/);
+  card.parentNode = { host: { localName: "yad-widget-card" } };
+  card.connectedCallback();
+  assert.match(card.shadowRoot.innerHTML, /<ha-card>/);
+  assert.doesNotMatch(card.shadowRoot.innerHTML, /<ha-card class="standard-dashboard">/);
 });
 
 test("new installations can find helper guidance and enable control without old automations", async () => {
@@ -1589,18 +1739,20 @@ test("dashboard control flags refresh without resetting configuration and discar
 test("the dashboard clock also refreshes live control indicators", () => {
   const card = makeCard(), timers = [];
   const originalInterval = context.setInterval;
-  let refreshes = 0;
+  let refreshes = 0, sceneUpdates = 0;
   context.setInterval = (callback, interval) => { timers.push({ callback, interval }); return timers.length; };
   card.isConnected = true;
   card._resolveAreaPictures = () => {};
   card._refreshSchedules = () => {};
   card._refreshHistory = () => {};
   card._refreshSharedConfiguration = () => { refreshes++; };
+  card._updateHomeScene = () => { sceneUpdates++; };
   try {
     card._startData();
     const before = refreshes;
     timers.find((timer) => timer.interval === 30000).callback();
     assert.equal(refreshes, before + 1);
+    assert.equal(sceneUpdates, 1);
   } finally {
     context.setInterval = originalInterval;
     card.disconnectedCallback();
@@ -1709,7 +1861,11 @@ test("house flows distinguish active, idle and unknown using paired temperature 
   assert.match(html, /class="flow-line active" style="--flow-color:rgb\(184,70,49\)"/);
   assert.match(html, /class="flow-line idle" style="--flow-color:#9d9690"/);
   assert.match(html, /class="flow-line unknown" style="--flow-color:#9d9690"/);
+  assert.match(html, /0 active · 1 idle · 1 configured/);
   assert.match(html, /Avg 20\.0° \/ target 20\.0° · 1 area/);
+  card._hass.states["climate.ac"].attributes.hvac_action = "off";
+  assert.match(card._homeView(), /0 active · 0 idle · 1 configured/);
+  card._hass.states["climate.ac"].attributes.hvac_action = "idle";
   card._hass.states["input_number.heat"].state = "unavailable";
   assert.match(card._homeView(), /class="flow-line active" style="--flow-color:#9d9690"/);
 });
@@ -1729,16 +1885,49 @@ test("house flow boxes count reported heating actions without counting idle, coo
     "climate.unknown": { state: "unavailable", attributes: { hvac_action: "heating" } },
   };
   let html = card._homeView();
-  assert.equal((html.match(/class="flow-count"/g) || []).length, 2);
-  assert.equal((html.match(/class="flow-count-value">1 heating now/g) || []).length, 2);
-  assert.match(html, /2 active · 3 configured · 1 unknown · 1 heating now/);
+  assert.equal((html.match(/class="flow-count"/g) || []).length, 3);
+  assert.match(html, /class="flow-count-value">1 heating now/);
+  assert.match(html, /class="flow-count-value">1\+ heating now/);
+  assert.match(html, /2 active · 0 idle · 3 configured · 1 unknown · 1 heating now/);
   card._hass.states["climate.heat"].attributes.hvac_action = "idle";
   card._hass.states["climate.ac_heat"].attributes.hvac_action = "idle";
   html = card._homeView();
-  assert.equal((html.match(/class="flow-count"/g) || []).length, 1);
+  assert.equal((html.match(/class="flow-count"/g) || []).length, 3);
   assert.match(html, /class="flow-count-value">0 heating now/);
+  assert.match(html, /AIR CONDITIONING[\s\S]*?class="flow-count-value">Unknown/);
   card._hass.states["climate.ac_cool"].attributes.hvac_action = "idle";
-  assert.doesNotMatch(card._homeView(), /class="flow-count"/);
+  assert.equal((card._homeView().match(/class="flow-count"/g) || []).length, 3);
+});
+
+test("active house flow bubbles use equipment icons including the boiler", () => {
+  const card = makeCard();
+  card._config.rooms = [{ name: "Study", radiator: "climate.rad", ac: "climate.ac" }];
+  card._config.boiler = "climate.boiler";
+  card._hass.states = {
+    "climate.rad": { state: "heat", attributes: { hvac_action: "heating" } },
+    "climate.ac": { state: "cool", attributes: { hvac_action: "cooling" } },
+    "climate.boiler": { state: "heat", attributes: { hvac_action: "heating" } },
+  };
+  const html = card._homeView();
+  const bubbles = [...html.matchAll(/<g class="flow-count">([\s\S]*?)<\/g><text[\s\S]*?<\/g>/g)].map((match) => match[0]);
+  assert.equal(bubbles.length, 3);
+  for (const [index, kind] of ["radiator", "ac", "boiler"].entries()) {
+    assert.ok(bubbles[index].includes(card._equipmentIconShape(kind)));
+  }
+  assert.match(bubbles[1], /0 heating now/);
+  assert.match(bubbles[2], /BOILER[\s\S]*Heating now/);
+  card._hass.states["climate.boiler"].attributes.hvac_action = "idle";
+  const idle = card._homeView();
+  assert.equal((idle.match(/class="flow-count"/g) || []).length, 3);
+  assert.match(idle, /BOILER[\s\S]*class="flow-count-value">Idle/);
+  card._hass.states["climate.boiler"] = { state: "off", attributes: {} };
+  assert.match(card._homeView(), /BOILER[\s\S]*class="flow-count-value">Off/);
+  card._hass.states["climate.boiler"] = { state: "unavailable", attributes: {} };
+  assert.match(card._homeView(), /BOILER[\s\S]*class="flow-count-value">Unknown/);
+  card._config.rooms = [];
+  card._config.boiler = "";
+  const missing = card._homeView();
+  assert.equal((missing.match(/class="flow-count-value">Not configured/g) || []).length, 3);
 });
 
 test("home overview reports unavailable equipment and opens the selected area", async () => {
@@ -1756,8 +1945,8 @@ test("home overview reports unavailable equipment and opens the selected area", 
   };
   assert.equal(card._tab, "home");
   const html = card._homeView();
-  assert.match(html, /1 heating · 2 configured · 1 unknown/);
-  assert.match(html, /1 active · 1 configured/);
+  assert.match(html, /1 heating · 0 idle · 2 configured · 1 unknown/);
+  assert.match(html, /1 active · 0 idle · 1 configured/);
   assert.match(html, /20\.0°/);
   assert.match(html, /1 of 2 areas reporting/);
   await click(card, { action: "open-room", index: "1" });

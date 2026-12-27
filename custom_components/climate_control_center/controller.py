@@ -4,7 +4,7 @@ import asyncio
 from collections import deque
 from collections.abc import Awaitable, Callable
 from copy import deepcopy
-from datetime import datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 import logging
 from math import isfinite
 from typing import Any, TYPE_CHECKING, TypeVar
@@ -387,10 +387,32 @@ class Controller:
             for entity_id, manual in list(manual_modes.items()):
                 schedule = self._hass.states.get(manual["schedule"])
                 if (
+                    manual.get("boot") == self._boot_id
+                    and schedule is not None and schedule.state in ("on", "off")
+                    and "resume_after" in manual
+                ):
+                    zone = ZoneInfo(manual["resume_timezone"])
+                    if manual["resume_timezone"] != self._hass.config.time_zone:
+                        schedule_requires_review = True
+                    elif (
+                        schedule.last_changed.astimezone(zone).date()
+                        >= date.fromisoformat(manual["resume_after"])
+                    ):
+                        if schedule.state == "on":
+                            del manual_modes[entity_id]
+                            continue
+                        schedule_requires_review = True
+                    else:
+                        schedule_requires_review = False
+                else:
+                    schedule_requires_review = False
+                if (
                     manual.get("boot") != self._boot_id
                     or schedule is None or schedule.state not in ("on", "off")
+                    or schedule_requires_review
                     or (
                         "until" not in manual
+                        and "resume_after" not in manual
                         and schedule.last_changed >= datetime.fromisoformat(manual["at"])
                     )
                 ):
@@ -567,6 +589,18 @@ class Controller:
                 self._pending_modes.setdefault(device, {key: mode[key] for key in ("mode", "schedule", "at")})
             elif "until" in mode:
                 continue
+            elif "resume_after" in mode:
+                zone = ZoneInfo(mode["resume_timezone"])
+                if mode["resume_timezone"] != self._hass.config.time_zone:
+                    self._pending_modes.setdefault(
+                        device, {key: mode[key] for key in ("mode", "schedule", "at")}
+                    )
+                elif (
+                    state.state != "on"
+                    or state.last_changed.astimezone(zone).date()
+                    < date.fromisoformat(mode["resume_after"])
+                ):
+                    continue
             del self._manual_modes[device]
             self._mode_version += 1
             self._queue_mode_save()
@@ -609,7 +643,7 @@ class Controller:
         state, previous = event.data["new_state"], event.data["old_state"]
         if (
             state is None or previous is None
-            or state.state in ("unknown", "unavailable")
+            or state.state in ("off", "unknown", "unavailable")
             or previous.state in ("unknown", "unavailable")
         ):
             return
@@ -1064,12 +1098,11 @@ class Controller:
             if not isinstance(mode, str) or any(source not in self._device_schedules for source in targets):
                 return False
             for source in targets:
-                schedule, device = self._device_schedules[source]
+                device = self._device_schedules[source][1]
                 allowed = ("off", "heat") if device == "radiator" else ("off", "heat", "cool")
                 if service == "turn_on":
                     allowed += ("on",)
-                state = self._hass.states.get(schedule)
-                if mode not in allowed or state is None or state.state not in ("on", "off"):
+                if mode not in allowed:
                     return False
         elif value is None:
             return False
@@ -1844,7 +1877,26 @@ class Controller:
                         "until" in previous
                         and datetime.fromisoformat(previous["until"]) > datetime.fromisoformat(pending["at"])
                     )
-                    if retain_until or schedule.last_changed < datetime.fromisoformat(pending["at"]):
+                    if state.state == "off":
+                        zone = ZoneInfo(self._hass.config.time_zone)
+                        resume_after = (
+                            datetime.fromisoformat(pending["at"]).astimezone(zone).date()
+                            + timedelta(days=1)
+                        )
+                        if (
+                            schedule.state == "on"
+                            and schedule.last_changed.astimezone(zone).date() >= resume_after
+                        ):
+                            manual.pop(entity_id, None)
+                        else:
+                            manual[entity_id] = {
+                                **pending,
+                                "mode": "off",
+                                "boot": self._boot_id,
+                                "resume_after": resume_after.isoformat(),
+                                "resume_timezone": self._hass.config.time_zone,
+                            }
+                    elif retain_until or schedule.last_changed < datetime.fromisoformat(pending["at"]):
                         manual[entity_id] = {**pending, "mode": state.state, "boot": self._boot_id}
                         if retain_until:
                             manual[entity_id]["until"] = previous["until"]

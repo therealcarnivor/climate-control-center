@@ -123,6 +123,33 @@ class ConfigurationStoreTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "must be loaded"):
             await handover.async_disarm()
 
+    def test_handover_validates_next_day_off_hold(self):
+        manual = {
+            "mode": "off",
+            "schedule": "schedule.heat",
+            "at": "2026-12-18T12:00:00+00:00",
+            "boot": "0" * 32,
+            "resume_after": "2026-12-19",
+            "resume_timezone": "UTC",
+        }
+        record = {
+            "active": True,
+            "legacy": ["automation.heat"],
+            "revision": 0,
+            "manual_modes": {"climate.radiator": manual},
+        }
+        self.assertEqual(HandoverStore._validate(record)["manual_modes"]["climate.radiator"], manual)
+        for invalid in (
+            {**manual, "resume_after": "tomorrow"},
+            {**manual, "resume_after": "2026-12-18"},
+            {**manual, "resume_timezone": "not/a-time-zone"},
+            {**manual, "mode": "heat"},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "Invalid outside mode"):
+                HandoverStore._validate({
+                    **record, "manual_modes": {"climate.radiator": invalid},
+                })
+
     async def test_handover_validates_recorded_automation_states(self):
         handover = HandoverStore(self.hass)
         await handover.async_load()
