@@ -1,6 +1,7 @@
 {
   "domain": "climate_control_center",
   "name": "Climate Control Center",
+  "after_dependencies": ["http"],
   "codeowners": ["@therealcarnivor"],
   "config_flow": true,
   "dependencies": ["websocket_api"],

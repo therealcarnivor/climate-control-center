@@ -3,6 +3,7 @@
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import CoreState, HomeAssistant
 from homeassistant.exceptions import ConfigEntryError
+from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.typing import ConfigType
 
 from .action_history import ActionHistory
@@ -16,6 +17,8 @@ from .runtime import RuntimeData
 from .storage import AutomationSelectionStore, ConfigurationStore, HandoverStore
 from .transition_monitor import TransitionMonitor
 from .websocket import register_commands
+
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:

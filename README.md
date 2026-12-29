@@ -99,8 +99,8 @@ defaults.
 
 ## Install
 
-This repository is currently private and is not available in the HACS default
-store. To install it manually, copy
+This public repository is not yet available in the HACS default store. To
+install it manually, copy
 `custom_components/climate_control_center` into
 `/config/custom_components/climate_control_center` on Home Assistant and
 restart. Then go to **Settings → Devices & services → Add integration** and add
