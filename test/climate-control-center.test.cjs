@@ -20,7 +20,7 @@ const context = {
   console,
   setTimeout, clearTimeout, setInterval, clearInterval,
 };
-vm.runInNewContext(fs.readFileSync(require("node:path").join(__dirname, "..", "climate-control-center.js"), "utf8"), context);
+vm.runInNewContext(fs.readFileSync(require("node:path").join(__dirname, "..", "custom_components", "climate_control_center", "frontend", "climate-control-center.js"), "utf8"), context);
 
 function makeCard() {
   const card = new Card();

@@ -1940,7 +1940,7 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.hass.states.get("climate.room").state, "off")
         self.assertEqual(float(self.hass.states.get("input_number.target").state), 19)
 
-    async def test_manual_off_outside_schedule_expires_at_start(self):
+    async def test_manual_off_outside_schedule_stays_off_for_same_day_schedule_periods(self):
         self.hass.states.async_set("schedule.heat", "off")
         await self.hass.async_block_till_done()
         await self.controller.async_activate(LEGACY)
@@ -1951,7 +1951,8 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         await self.hass.async_block_till_done()
         self.hass.states.async_set("schedule.heat", "on")
         await self.hass.async_block_till_done()
-        self.assertEqual(self.hass.states.get("climate.room").state, "heat")
+        self.assertEqual(self.hass.states.get("climate.room").state, "off")
+        self.assertIn("climate.room", self.controller.manual_modes)
 
     async def test_direct_turn_off_and_turn_on_commands_are_scoped(self):
         @callback

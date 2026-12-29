@@ -6,6 +6,7 @@ from homeassistant.exceptions import ConfigEntryError
 from homeassistant.helpers.typing import ConfigType
 
 from .action_history import ActionHistory
+from .card import async_register_card
 from .const import DOMAIN
 from .control_state import ControlStateStore
 from .controller import Controller
@@ -20,6 +21,7 @@ from .websocket import register_commands
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """Register the protected configuration and preview commands."""
     register_commands(hass)
+    await async_register_card(hass)
     return True
 
 

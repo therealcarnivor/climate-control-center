@@ -99,16 +99,16 @@ defaults.
 
 ## Install
 
-This repository is currently private. HACS requires
-a public repository; the included `hacs.json` prepares the dashboard card for
-future HACS distribution but does not mean the project is ready for listing.
-Monitor the companion integration when enabling equipment control.
+This repository is currently private and is not available in the HACS default
+store. To install it manually, copy
+`custom_components/climate_control_center` into
+`/config/custom_components/climate_control_center` on Home Assistant and
+restart. Then go to **Settings → Devices & services → Add integration** and add
+**Climate Control Center**.
 
-1. Copy `climate-control-center.js` to `/config/www/climate-control-center.js`
-   on Home Assistant.
-2. Add `/local/climate-control-center.js` as a JavaScript module under
-   **Settings → Dashboards → Resources**. Refresh the browser.
-3. Add a custom card:
+The integration serves and registers the bundled dashboard card automatically;
+you do not need to copy a JavaScript file or add a dashboard resource. Add the
+card to a dashboard:
 
    ```yaml
    type: custom:climate-control-center
@@ -378,13 +378,14 @@ YAD versions; it does not change control behavior.
 - Temperature thresholds assume Celsius; Fahrenheit installations are not
   converted.
 
-## Future HACS listing
+## HACS publication status
 
-Before submitting for default HACS inclusion, make the repository public, run
-HACS validation successfully, publish a GitHub release, and add an image to this
-README. Complete broader live equipment validation and document the supported
-deployment path. A custom integration has separate HACS packaging and validation
-requirements from the dashboard card.
+The integration is the HACS package; its dashboard card is bundled inside the
+integration and registered with Home Assistant's frontend. HACS only installs
+public repositories. Default-store submission also requires repository
+description/topics, enabled issues, passing HACS validation and Hassfest checks,
+and a published GitHub release. The default-store pull request belongs in the
+HACS integration list.
 
 ## License
 
@@ -394,8 +395,9 @@ Climate Control Center is licensed under the [MIT License](LICENSE).
 
 ```powershell
 node --test '.\test\climate-control-center.test.cjs'
-node --check '.\climate-control-center.js'
+node --check '.\custom_components\climate_control_center\frontend\climate-control-center.js'
 python -m unittest discover -s test -p 'test_climate_*.py'
 ```
 
-The storage tests require the matching Home Assistant Core dependencies.
+Install Home Assistant Core with `python -m pip install homeassistant` before
+running the Python tests.

@@ -1878,24 +1878,27 @@ class Controller:
                         and datetime.fromisoformat(previous["until"]) > datetime.fromisoformat(pending["at"])
                     )
                     if state.state == "off":
-                        zone = ZoneInfo(self._hass.config.time_zone)
-                        resume_after = (
-                            datetime.fromisoformat(pending["at"]).astimezone(zone).date()
-                            + timedelta(days=1)
-                        )
-                        if (
-                            schedule.state == "on"
-                            and schedule.last_changed.astimezone(zone).date() >= resume_after
-                        ):
+                        if schedule.last_changed >= datetime.fromisoformat(pending["at"]):
                             manual.pop(entity_id, None)
                         else:
-                            manual[entity_id] = {
-                                **pending,
-                                "mode": "off",
-                                "boot": self._boot_id,
-                                "resume_after": resume_after.isoformat(),
-                                "resume_timezone": self._hass.config.time_zone,
-                            }
+                            zone = ZoneInfo(self._hass.config.time_zone)
+                            resume_after = (
+                                datetime.fromisoformat(pending["at"]).astimezone(zone).date()
+                                + timedelta(days=1)
+                            )
+                            if (
+                                schedule.state == "on"
+                                and schedule.last_changed.astimezone(zone).date() >= resume_after
+                            ):
+                                manual.pop(entity_id, None)
+                            else:
+                                manual[entity_id] = {
+                                    **pending,
+                                    "mode": "off",
+                                    "boot": self._boot_id,
+                                    "resume_after": resume_after.isoformat(),
+                                    "resume_timezone": self._hass.config.time_zone,
+                                }
                     elif retain_until or schedule.last_changed < datetime.fromisoformat(pending["at"]):
                         manual[entity_id] = {**pending, "mode": state.state, "boot": self._boot_id}
                         if retain_until:
