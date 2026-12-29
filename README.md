@@ -53,6 +53,14 @@ of truth.
 - **Automatic refresh:** Schedule and history views refresh every five minutes;
   failures are shown with refresh controls.
 
+The following previews use sample data:
+
+| Home | Areas |
+|---|---|
+| ![Home tab showing a climate overview](docs/images/tab-home.png) | ![Areas tab showing room controls](docs/images/tab-areas.png) |
+| **Schedules** | **History** |
+| ![Schedules tab showing weekly heating and AC windows](docs/images/tab-schedules.png) | ![History tab showing a room temperature chart](docs/images/tab-history.png) |
+
 ## Detailed dashboard features
 
 - **Radiators and AC:** Independent room control with shared schedules,
