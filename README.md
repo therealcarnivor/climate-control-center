@@ -135,6 +135,47 @@ entity IDs below are examples; choose your own.
    detect presence by itself: change it manually, or connect it to your own
    presence automation. After it stays off for five minutes, the controller
    requests all configured equipment off; an on state resumes normal rules.
+   For example, if `group.people_all` and `group.people_guests` track your
+   household and guests, an automation can keep the helper in sync and update
+   it again when Home Assistant starts:
+
+   ```yaml
+   alias: Home - People Home Mode (Helper)
+   description: ""
+   mode: single
+   triggers:
+     - entity_id: group.people_all
+       trigger: state
+     - entity_id: group.people_guests
+       trigger: state
+     - event: start
+       trigger: homeassistant
+   conditions: []
+   actions:
+     - choose:
+         - conditions:
+             - condition: or
+               conditions:
+                 - condition: state
+                   entity_id: group.people_all
+                   state: home
+                 - condition: state
+                   entity_id: group.people_guests
+                   state: home
+           sequence:
+             - target:
+                 entity_id: input_boolean.occupancy
+               action: input_boolean.turn_on
+       default:
+         - target:
+             entity_id: input_boolean.occupancy
+           action: input_boolean.turn_off
+   ```
+
+   Replace the group and helper entity IDs with yours. You can instead use
+   another presence source or control the toggle manually; this automation is
+   an example, not a requirement.
+
 2. **Schedules — Schedule** ([guide](https://www.home-assistant.io/integrations/schedule/)).
    Create a weekly heating schedule if using radiators and an AC schedule if
    using AC. Add the desired active time blocks. A schedule is on inside its
@@ -347,6 +388,8 @@ Outside YAD, the card uses Home Assistant's active theme colors and follows its
 light, dark, or automatic mode.
 
 ### YAD embedding
+
+![Climate Control Center card embedded in a YAD dashboard](docs/images/climate-control-center-yad.png)
 
 Add a `card` widget to a YAD page and allocate the desired grid area. For
 example, using the column counts and row spans appropriate for your YAD setup:
