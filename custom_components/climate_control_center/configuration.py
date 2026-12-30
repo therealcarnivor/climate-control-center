@@ -162,7 +162,7 @@ def _agile(value: Any, configuration: dict[str, Any]) -> dict[str, Any] | None:
     if value is None:
         return None
     if not isinstance(value, dict) or set(value) - {
-        *_AGILE_ENTITIES, "max_price", "must_have", "must_not_have",
+        *_AGILE_ENTITIES, "max_price", "must_have", "must_not_have", "show_comparison",
     }:
         raise ValueError("agile has invalid fields")
     if all(value.get(key) in (None, "", []) for key in value):
@@ -178,6 +178,11 @@ def _agile(value: Any, configuration: dict[str, Any]) -> dict[str, Any] | None:
     for field in ("must_have", "must_not_have"):
         result[field] = validate_windows(value.get(field, []), f"agile.{field}")
     check_window_conflicts(result["must_have"], result["must_not_have"])
+    show_comparison = value.get("show_comparison", False)
+    if type(show_comparison) is not bool:
+        raise ValueError("agile.show_comparison must be true or false")
+    if show_comparison:
+        result["show_comparison"] = True
     if not configuration.get("ac_schedule"):
         raise ValueError("ac_schedule is required for Agile mode fallback")
     if result["schedule"] in (configuration.get("ac_schedule"), configuration.get("heating_schedule")):

@@ -87,6 +87,8 @@
       const blocks = [{ from: "00:00:00", to: "06:30:00" }, { from: "11:00:00", to: "15:00:00" }, { from: "22:00:00", to: "24:00:00" }];
       return {
         configured: true, enabled: agileEnabled, helper: agile.schedule, max_price: agile.max_price,
+        must_have: agile.must_have || [], must_not_have: agile.must_not_have || [],
+        show_comparison: !!agile.show_comparison,
         state: "on", generated_at: new Date().toISOString(), helper_error: null,
         days: [
           { weekday: days[today], schedule: blocks, fallback: [], rates_available: true, rates_error: null, clock_change: false },

@@ -2087,6 +2087,54 @@ test("Agile mode greys out the AC schedule and shows the generated schedule read
   assert.equal(card._acScheduleState(), "off");
   assert.deepEqual(JSON.parse(JSON.stringify(card._effectiveAcSchedule()[today])), [{ from: "00:00:00", to: "24:00:00" }]);
   assert.match(card._scheduleView(), /No rates · normal AC schedule/);
+
+  card._agile.enabled = false;
+  assert.doesNotMatch(card._scheduleView(), /<span>Agile<\/span>/);
+  card._agile.show_comparison = true;
+  const compared = card._scheduleView();
+  assert.match(compared, /week-line--disabled" title="Comparison only[^"]*"><span>Agile</);
+  assert.doesNotMatch(compared, /Replaced by the Agile AC schedule|data-action="load-schedule" disabled/);
+});
+
+test("must-have and must-not-have stripes carry overnight times into the next day", () => {
+  const card = makeCard();
+  card._agile = { configured: true, enabled: true, days: [],
+    must_have: [{ days: ["sunday"], from: "23:00", to: "01:00" }],
+    must_not_have: [{ days: ["monday"], from: "21:00", to: "00:00" }] };
+  const blocks = (list, day) => JSON.parse(JSON.stringify(card._agileRuleBlocks(list, day)));
+
+  assert.deepEqual(blocks("must_have", "sunday"), [{ from: "23:00", to: "24:00" }]);
+  assert.deepEqual(blocks("must_have", "monday"), [{ from: "00:00", to: "01:00" }]);
+  assert.deepEqual(blocks("must_not_have", "monday"), [{ from: "21:00", to: "24:00" }]);
+  assert.deepEqual(blocks("must_not_have", "tuesday"), []);
+  assert.match(card._agileWeekLine("monday"), /week-must".*week-must-not"/);
+});
+
+test("Agile price and time changes save themselves without saving other edits", async () => {
+  const card = makeCard();
+  const saved = { rooms: [], systems: [], agile: { schedule: "schedule.agile", current_rates: "event.a", next_rates: "event.b", max_price: 25, must_have: [], must_not_have: [] } };
+  const sent = [];
+  card._hass.callWS = async (message) => {
+    if (message.type !== "climate_control_center/configuration/save") return { configured: true, enabled: false };
+    sent.push(message.configuration);
+    return { configuration: JSON.parse(JSON.stringify(message.configuration)), revision: 2 };
+  };
+  const setup = card._setup = { tab: "agile", revision: 1, draft: JSON.parse(JSON.stringify(saved)), snapshot: JSON.stringify(saved), searchQueries: {}, previewGeneration: 0 };
+
+  setup.draft.agile.max_price = 20;
+  setup.timePicker = "must_have:0:from";
+  await card._applyAgileSettings(setup);
+  assert.equal(sent.length, 0);
+
+  setup.timePicker = "";
+  setup.draft.boiler = "climate.boiler";
+  await card._applyAgileSettings(setup);
+  assert.equal(sent[0].agile.max_price, 20);
+  assert.equal("boiler" in sent[0], false);
+  assert.equal(setup.draft.boiler, "climate.boiler");
+  assert.equal(setup.revision, 2);
+  assert.equal(card._setupDirty(), true);
+  assert.equal(card._pendingAgile(), null);
 });
 
 test("Agile setup edits windows, prunes empty settings and gates generation on saving", async () => {
@@ -2096,10 +2144,22 @@ test("Agile setup edits windows, prunes empty settings and gates generation on s
 
   await click(card, { action: "agile-add-window", list: "must_have" });
   card._change({ target: { dataset: { agileList: "must_have", agileField: "day", index: "0" }, value: "monday", checked: false } });
-  card._change({ target: { dataset: { agileList: "must_have", agileField: "to", index: "0" }, value: "24:00" } });
   const [entry] = card._setup.draft.agile.must_have;
+  const pick = (field, part, value) => click(card, { action: "agile-time-set", list: "must_have", index: "0", field, part, value });
+  await click(card, { action: "agile-time-open", list: "must_have", index: "0", field: "to" });
+  assert.match(card._agileSetupView(), /data-part="hour" data-value="24"/);
+  await pick("to", "hour", "24");
   assert.equal(entry.days.includes("monday"), false);
   assert.equal(entry.to, "24:00");
+  await pick("from", "hour", "21");
+  await pick("from", "minute", "30");
+  await pick("to", "hour", "06");
+  assert.deepEqual([entry.from, entry.to], ["21:30", "06:00"]);
+  assert.match(card._agileSetupView(), /Runs overnight/);
+  await click(card, { action: "agile-price-step", delta: "5" });
+  await click(card, { action: "agile-price-step", delta: "-1" });
+  assert.equal(card._setup.draft.agile.max_price, 4);
+  delete card._setup.draft.agile.max_price;
 
   card._agile = { configured: true, enabled: false, max_price: 15, days: [] };
   assert.match(card._agileSetupView(), /data-action="agile-generate" disabled/);

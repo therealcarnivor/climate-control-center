@@ -68,6 +68,15 @@ class AgileLogicTests(unittest.TestCase):
         self.assertEqual(on, [(utc(DAY, 23), utc(DAY + timedelta(days=1), 1))])
         self.assertEqual(covered, on)
 
+    def test_previous_nights_window_still_applies_the_next_morning(self):
+        slots = parse_rates(rates(DAY, [0.01] * 48), DAY, LONDON)
+        dates = [DAY - timedelta(days=1), DAY]
+        on, _ = agile_intervals(
+            {"max_price": 10, "must_have": [], "must_not_have": [window("21:00", "06:00", ("sunday", "monday"))]},
+            slots, dates, LONDON,
+        )
+        self.assertEqual(on, [(utc(DAY, 6), utc(DAY, 21))])
+
     def test_overlapping_windows_are_rejected_including_week_wrap(self):
         check_window_conflicts([window("10:00", "11:00")], [window("11:00", "12:00")])
         with self.assertRaisesRegex(ValueError, "monday at 00:30"):
@@ -118,9 +127,12 @@ class AgileLogicTests(unittest.TestCase):
             validate_configuration({**base, "agile": agile})["agile"],
             {**agile, "must_have": [], "must_not_have": []},
         )
+        compared = validate_configuration({**base, "agile": {**agile, "show_comparison": True}})
+        self.assertIs(compared["agile"]["show_comparison"], True)
         self.assertNotIn("agile", validate_configuration({**base, "agile": {}}))
         for change in (
             {"schedule": "schedule.ac"}, {"max_price": "12"}, {"next_rates": "event.today"},
+            {"show_comparison": "yes"},
             {"current_rates": "sensor.today"}, {"must_have": [window("01:00", "03:00")],
             "must_not_have": [window("02:00", "04:00")]},
         ):

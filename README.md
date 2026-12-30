@@ -341,9 +341,19 @@ Agile mode runs AC units only when electricity is cheap enough, using the rate
 | Must not have | weekly from/to times | Scheduled AC is disabled. Boosts and manual control still work. |
 
 An AC schedule is also required, as the fallback. Add as many must-have and
-must-not-have times as needed, each with its own days. An end before the start
-runs overnight, `24:00` means midnight, and the two lists cannot overlap. Save
-the setup, then use **Generate schedule** and **Enable Agile schedule**.
+must-not-have times as needed, each with its own days. Times are picked with
+on-screen buttons, so no keyboard is needed. An end before the start runs
+overnight into the next day (a Monday 21:00–06:00 time ends on Tuesday
+morning), `24:00` means midnight, and the two lists cannot overlap. Agile
+schedule bars show must-have times in striped green and must-not-have times in
+striped red. Save the setup once, then use **Generate schedule** and
+**Enable Agile schedule**. After that, changes to the maximum cost, must-have or
+must-not-have times are saved and the schedule regenerated automatically,
+including on equipment under active control.
+
+To compare before enabling it, tick **Show on the Schedules tab for comparison**.
+While Agile is off, the main Schedules tab then shows a greyed-out Agile row next
+to the normal AC schedule. It is for display only and does not control the AC.
 
 - AC is on when the rate is at or below the maximum, or in a must-have time,
   except during must-not-have times.
