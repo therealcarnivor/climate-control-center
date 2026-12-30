@@ -36,6 +36,7 @@ class ExclusionMonitor:
             old is not None and new is not None
             and new.entity_id.startswith("schedule.")
             and old.state == "off" and new.state == "on"
+            and not (self._runtime.agile and self._runtime.agile.owns(new.entity_id))
         ):
             self._start_refresh(new.entity_id, new.last_changed)
 

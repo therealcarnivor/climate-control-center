@@ -1,7 +1,10 @@
 """Validation for the shared climate control configuration."""
 
+from math import isfinite
 import re
 from typing import Any
+
+from .agile_schedule import check_window_conflicts, validate_windows
 
 
 _ENTITY_ID = re.compile(r"^[a-z0-9_]+\.[a-z0-9_]+$")
@@ -49,7 +52,7 @@ def validate_configuration(value: Any) -> dict[str, Any]:
     """Validate and normalize dashboard configuration without touching devices."""
     if not isinstance(value, dict):
         raise ValueError("Configuration must be an object")
-    allowed = {*_GLOBAL_ENTITIES, "rooms", "systems"}
+    allowed = {*_GLOBAL_ENTITIES, "rooms", "systems", "agile"}
     extra = set(value) - allowed
     if extra:
         raise ValueError(f"Unknown configuration fields: {', '.join(sorted(extra))}")
@@ -143,4 +146,42 @@ def validate_configuration(value: Any) -> dict[str, Any]:
         raise ValueError("heating_schedule is required for radiators")
     if any(room.get("ac") for room in result["rooms"]) and not result.get("ac_schedule"):
         raise ValueError("ac_schedule is required for AC units")
+    if (agile := _agile(value.get("agile"), result)) is not None:
+        result["agile"] = agile
+    return result
+
+
+_AGILE_ENTITIES = {
+    "schedule": ("schedule",),
+    "current_rates": ("event",),
+    "next_rates": ("event",),
+}
+
+
+def _agile(value: Any, configuration: dict[str, Any]) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) - {
+        *_AGILE_ENTITIES, "max_price", "must_have", "must_not_have",
+    }:
+        raise ValueError("agile has invalid fields")
+    if all(value.get(key) in (None, "", []) for key in value):
+        return None
+    result: dict[str, Any] = {
+        key: _entity(value.get(key), domains, f"agile.{key}")
+        for key, domains in _AGILE_ENTITIES.items()
+    }
+    price = value.get("max_price")
+    if type(price) not in (int, float) or not isfinite(price) or not -100 <= price <= 1000:
+        raise ValueError("agile.max_price must be a number of pence per kWh")
+    result["max_price"] = price
+    for field in ("must_have", "must_not_have"):
+        result[field] = validate_windows(value.get(field, []), f"agile.{field}")
+    check_window_conflicts(result["must_have"], result["must_not_have"])
+    if not configuration.get("ac_schedule"):
+        raise ValueError("ac_schedule is required for Agile mode fallback")
+    if result["schedule"] in (configuration.get("ac_schedule"), configuration.get("heating_schedule")):
+        raise ValueError("agile.schedule must be a separate schedule helper")
+    if result["current_rates"] == result["next_rates"]:
+        raise ValueError("agile current and next day rate entities must differ")
     return result

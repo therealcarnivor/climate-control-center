@@ -22,6 +22,9 @@
       "sensor.wittboy_outdoor_temperature": { state: "8.5", attributes: {} },
       "input_select.ac_system_a_mode": { state: "heat", attributes: {} },
       "input_select.ac_system_b_mode": { state: "idle", attributes: {} },
+      "schedule.octopus_agile_ac": { state: "off", attributes: {} },
+      "event.agile_current_day_rates": { state: "unknown", attributes: {} },
+      "event.agile_next_day_rates": { state: "unknown", attributes: {} },
       "automation.preview_radiators": { state: "on", attributes: { friendly_name: "Preview radiator automation" } },
       "automation.preview_ac": { state: "on", attributes: { friendly_name: "Preview AC automation" } },
       "automation.preview_boiler": { state: "on", attributes: { friendly_name: "Preview boiler automation" } },
@@ -76,6 +79,21 @@
       { at: new Date().toISOString(), mode: "simulation", status: "proposed", entity_id: "climate.bedroom_1", operation: "set_hvac_mode", value: "heat" },
       { at: new Date(Date.now() - 1800000).toISOString(), mode: "live", status: "attempted", entity_id: "climate.bedroom_2", operation: "set_temperature", value: 20 },
     ];
+    let agileEnabled = false;
+    const agileStatus = () => {
+      const agile = setup.agile;
+      if (!agile) return { configured: false, enabled: false };
+      const today = (new Date().getDay() + 6) % 7;
+      const blocks = [{ from: "00:00:00", to: "06:30:00" }, { from: "11:00:00", to: "15:00:00" }, { from: "22:00:00", to: "24:00:00" }];
+      return {
+        configured: true, enabled: agileEnabled, helper: agile.schedule, max_price: agile.max_price,
+        state: "on", generated_at: new Date().toISOString(), helper_error: null,
+        days: [
+          { weekday: days[today], schedule: blocks, fallback: [], rates_available: true, rates_error: null, clock_change: false },
+          { weekday: days[(today + 1) % 7], schedule: [], fallback: [{ from: "00:00:00", to: "24:00:00" }], rates_available: false, rates_error: null, clock_change: false },
+        ],
+      };
+    };
     let automationSelection = { revision: 0, automations: [] };
     const previewStatus = () => ({ enabled: previewHandover.active, recovery_required: false, external_review_required: false, recovery_holds: [], issues: [], last_error: null });
     const previewAutomations = () => Object.entries(states).filter(([id]) => id.startsWith("automation.")).map(([id, state]) => ({
@@ -167,6 +185,12 @@
             issues: [], exclusions: structuredClone(setupExclusions),
             limitations: ["Illustrative standalone mock: sample actions are not calculated by the real planner and no devices are controlled."],
           };
+        }
+        if (message.type === "climate_control_center/agile/status") return agileStatus();
+        if (message.type === "climate_control_center/agile/generate") return agileStatus();
+        if (message.type === "climate_control_center/agile/enable") {
+          agileEnabled = message.enabled;
+          return agileStatus();
         }
         if (message.type === "media_source/resolve_media") return { url: previewPicture };
         if (message.type === "call_service") return { response: { [message.target.entity_id]: schedules[message.target.entity_id] } };

@@ -47,6 +47,9 @@ of truth.
   existing boost timers using each timer's configured default duration.
 - **Schedules:** View both schedules in weekly and 12-hour layouts, and edit
   UI-created schedules with permission. YAML schedules must be edited in YAML.
+- **Octopus Agile mode:** Optionally run AC from a schedule generated from
+  Agile electricity rates, a price cap, and must-have / must-not-have times. See
+  [Agile tab](#agile-tab-octopus-agile-mode).
 - **Recorder history:** Review 12 hours of room temperatures, target helpers,
   radiator/AC/boiler activity, and comfort comparison. Missing Recorder data is
   shown rather than inferred.
@@ -321,6 +324,39 @@ A configured radiator running-state sensor that is unavailable or unknown is
 warned about and assumed idle for boiler demand. Stuck-TRV recovery is
 unavailable for that reading.
 
+
+### Agile tab (Octopus Agile mode)
+
+Agile mode runs AC units only when electricity is cheap enough, using the rate
+`event` entities from the
+[Octopus Energy integration](https://github.com/BottlecapDave/HomeAssistant-OctopusEnergy).
+
+| Field | Entity type | Notes |
+|---|---|---|
+| Agile AC schedule helper | `schedule` | A separate helper created in the UI. Its times are **overwritten**. |
+| Current day rates | `event` | `event.octopus_energy_electricity_..._current_day_rates` |
+| Next day rates | `event` | `event.octopus_energy_electricity_..._next_day_rates` |
+| Maximum cost | number | Pence per kWh, including VAT. |
+| Must have | weekly from/to times | AC is enabled whatever the price. |
+| Must not have | weekly from/to times | Scheduled AC is disabled. Boosts and manual control still work. |
+
+An AC schedule is also required, as the fallback. Add as many must-have and
+must-not-have times as needed, each with its own days. An end before the start
+runs overnight, `24:00` means midnight, and the two lists cannot overlap. Save
+the setup, then use **Generate schedule** and **Enable Agile schedule**.
+
+- AC is on when the rate is at or below the maximum, or in a must-have time,
+  except during must-not-have times.
+- The schedule covers today and, once published, tomorrow. It regenerates when
+  the rates change and at midnight.
+- Where rates are missing or invalid, or belong to a different tariff, the normal
+  AC schedule applies. Must-have and must-not-have times still apply.
+- While Agile mode is on, the normal AC schedule is greyed out on the
+  **Schedules** tab and cannot be edited on the card. The Agile schedule is
+  read-only.
+- Occupancy, window, pause, boost and override rules continue to apply.
+- The controller uses exact times. The helper mirrors them for visibility, so
+  it can be approximate when the clocks change.
 
 ### Setup and preview
 

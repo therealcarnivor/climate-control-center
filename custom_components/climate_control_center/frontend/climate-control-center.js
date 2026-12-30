@@ -114,6 +114,7 @@ class ClimateControlCenter extends HTMLElement {
     this._scheduleLoading = false;
     this._scheduleRequest = 0;
     this._nextScheduleCache = null;
+    this._agile = null;
     this._schedule = null;
     this._scheduleDay = null;
     this._scheduleSnapshot = null;
@@ -303,7 +304,7 @@ class ClimateControlCenter extends HTMLElement {
     const previous = this._hass;
     this._hass = hass;
     if (previous && this._config) {
-      const changed = [["heating", this._config.heating_schedule], ["ac", this._config.ac_schedule]]
+      const changed = [["heating", this._config.heating_schedule], ["ac", this._config.ac_schedule], ["ac", this._agile?.helper]]
         .filter(([, id]) => id && previous.states?.[id] !== hass.states?.[id]);
       if (changed.length) {
         for (const [kind] of changed) delete this._schedules[kind];
@@ -425,6 +426,7 @@ class ClimateControlCenter extends HTMLElement {
     const entries = [["heating", this._config.heating_schedule], ["ac", this._config.ac_schedule]];
     this._scheduleLoading = true;
     this._render();
+    const agile = this._refreshAgile();
     const results = await Promise.allSettled(entries.map(async ([, entityId]) => {
       if (!entityId) throw new Error("No schedule configured.");
       const result = await this._hass.callWS({
@@ -435,6 +437,7 @@ class ClimateControlCenter extends HTMLElement {
       if (!schedule || typeof schedule !== "object") throw new Error(`No schedule returned for ${entityId}.`);
       return schedule;
     }));
+    await agile;
     if (request !== this._scheduleRequest) return;
     for (let i = 0; i < entries.length; i++) {
       const [kind] = entries[i];
@@ -449,6 +452,42 @@ class ClimateControlCenter extends HTMLElement {
     this._nextScheduleCache = null;
     this._scheduleLoading = false;
     if (!this._schedule && !this._busy) this._render();
+  }
+
+  async _refreshAgile() {
+    try {
+      const result = await this._hass.callWS({ type: "climate_control_center/agile/status" });
+      this._agile = typeof result?.enabled === "boolean" ? result : null;
+    } catch (error) {
+      if (error?.code === "unknown_command") this._agile = null;
+    }
+  }
+
+  _agileDay(weekday) {
+    return this._agile?.days?.find((day) => day.weekday === weekday);
+  }
+
+  _acScheduleState() {
+    const raw = this._value(this._config.ac_schedule);
+    if (!this._agile?.enabled) return raw;
+    const timeZone = this._hass?.config?.time_zone;
+    const now = Date.now();
+    const weekday = new Intl.DateTimeFormat("en-US", { timeZone, weekday: "long" }).format(new Date(now)).toLowerCase();
+    const day = this._agileDay(weekday);
+    if (!day || this._scheduleActiveAt({ [weekday]: day.fallback }, now, timeZone)) return raw;
+    return this._scheduleActiveAt({ [weekday]: day.schedule }, now, timeZone) ? "on" : "off";
+  }
+
+  _effectiveAcSchedule() {
+    if (!this._agile?.enabled) return this._schedules.ac;
+    return Object.fromEntries((this._agile.days || []).map((day) => {
+      const normal = this._schedules.ac?.[day.weekday] || [];
+      const fallback = day.fallback.flatMap((gap) => normal.map((block) => ({
+        from: block.from > gap.from ? block.from : gap.from,
+        to: block.to < gap.to ? block.to : gap.to,
+      })).filter((block) => block.from < block.to));
+      return [day.weekday, [...day.schedule, ...fallback].sort((a, b) => a.from.localeCompare(b.from))];
+    }));
   }
 
   async _refreshHistory() {
@@ -622,7 +661,7 @@ class ClimateControlCenter extends HTMLElement {
   }
 
   _scheduleOutlook(kind) {
-    const schedule = this._schedules[kind];
+    const schedule = kind === "ac" ? this._effectiveAcSchedule() : this._schedules[kind];
     if (!schedule) return `<div class="outlook-message">${this._scheduleLoading ? "Loading schedule…" : this._scheduleErrors[kind] ? "Schedule unavailable" : "No schedule data"}</div>`;
     const timeZone = this._hass?.config?.time_zone || Intl.DateTimeFormat().resolvedOptions().timeZone;
     const start = Math.floor(Date.now() / 60000) * 60000;
@@ -681,9 +720,9 @@ class ClimateControlCenter extends HTMLElement {
 
   _header() {
     const heat = this._value(this._config.heating_schedule);
-    const ac = this._value(this._config.ac_schedule);
+    const ac = this._acScheduleState();
     return `<header><div><div class="eyebrow brand">HOME / CLIMATE</div><h1>Climate control<span>.</span></h1><p>Your home, in its comfort zone.</p></div><div class="header-pills"><span class="pill"><i class="${this._value(this._config.occupancy) === "on" ? "on" : ""}"></i> ${this._value(this._config.occupancy) === "on" ? "Home" : ccEscape(this._value(this._config.occupancy))}</span><button class="pill setup-open" data-action="setup-open">⚙ Setup</button></div></header>
-      <div class="summary"><div><span>HEATING SCHEDULE</span><b><i class="${heat === "on" ? "on" : ""}"></i>${ccEscape(heat)}</b></div><div><span>AC SCHEDULE</span><b><i class="${ac === "on" ? "on" : ""}"></i>${ccEscape(ac)}</b></div><div><span>OUTSIDE</span><b>${ccEscape(this._temperature(this._available(this._config.outdoor) ? this._value(this._config.outdoor) : this._state(this._config.weather)?.attributes?.temperature))}</b></div><div><span>MULTISPLITS</span><b>${this._config.systems.map((id) => ccEscape(this._value(id))).join(" · ")}</b></div></div>`;
+      <div class="summary"><div><span>HEATING SCHEDULE</span><b><i class="${heat === "on" ? "on" : ""}"></i>${ccEscape(heat)}</b></div><div><span>${this._agile?.enabled ? "AGILE AC SCHEDULE" : "AC SCHEDULE"}</span><b><i class="${ac === "on" ? "on" : ""}"></i>${ccEscape(ac)}</b></div><div><span>OUTSIDE</span><b>${ccEscape(this._temperature(this._available(this._config.outdoor) ? this._value(this._config.outdoor) : this._state(this._config.weather)?.attributes?.temperature))}</b></div><div><span>MULTISPLITS</span><b>${this._config.systems.map((id) => ccEscape(this._value(id))).join(" · ")}</b></div></div>`;
   }
 
   _equipmentSummary(ids, activeActions, getAction) {
@@ -923,7 +962,7 @@ class ClimateControlCenter extends HTMLElement {
         </svg><div class="house-badge"><span>AVERAGE AREA TEMPERATURE</span><strong>${ccEscape(average)}</strong><small>${temperatures.length ? `${temperatures.length} of ${rooms.length} areas reporting` : "No readings available"}</small></div></div>
         <div class="home-stats">
           <button class="home-stat home-stat-button" data-action="more" data-id="${ccEscape(this._config.boiler)}" ${this._config.boiler ? "" : "disabled"}><span class="stat-icon heat-icon">◉</span><span><span class="eyebrow">BOILER</span><strong>${ccEscape(boiler)}</strong><small>${ccEscape(boilerActivity.unknown || !boilerActivity.total ? "Activity unknown" : "Tap for details ↗")}</small></span></button>
-          <button class="home-stat home-stat-button" data-action="tab" data-tab="schedules"><span class="stat-icon schedule-icon">◷</span><span><span class="eyebrow">SHARED SCHEDULES</span><strong>Your weekly rhythm</strong><small>Heating ${ccEscape(this._value(this._config.heating_schedule))} · AC ${ccEscape(this._value(this._config.ac_schedule))} ↗</small></span></button>
+          <button class="home-stat home-stat-button" data-action="tab" data-tab="schedules"><span class="stat-icon schedule-icon">◷</span><span><span class="eyebrow">SHARED SCHEDULES</span><strong>Your weekly rhythm</strong><small>Heating ${ccEscape(this._value(this._config.heating_schedule))} · ${this._agile?.enabled ? "Agile AC" : "AC"} ${ccEscape(this._acScheduleState())} ↗</small></span></button>
         </div>
       </div><p class="flow-guide">Active flows move when motion is enabled · deeper colour means closer to the paired average target · grey means idle or missing data</p>
       <div class="home-areas"><div class="section-title">Your areas <span>Tap an area to explore</span></div><div class="home-area-grid">${rooms.map((room, index) => this._areaTile(room, index)).join("") || `<p>No areas configured.</p>`}</div></div>
@@ -962,19 +1001,41 @@ class ClimateControlCenter extends HTMLElement {
     });
   }
 
-  _weekOverview(now = this._scheduleNow()) {
+  _weekBars(blocks, className, label) {
+    const minutes = (value) => Number(value.slice(0, 2)) * 60 + Number(value.slice(3, 5));
+    return blocks.map((block) => {
+      const from = minutes(block.from), to = minutes(block.to);
+      if (!Number.isFinite(from) || !Number.isFinite(to) || to <= from) return "";
+      return `<span class="week-block ${className}" style="left:${from / 1440 * 100}%;width:${(to - from) / 1440 * 100}%" title="${ccEscape(`${label} ${block.from.slice(0, 5)}–${block.to.slice(0, 5)}`)}"></span>`;
+    }).join("");
+  }
+
+  _weekRanges(blocks) {
+    return blocks.map((block) => `${block.from.slice(0, 5)}–${block.to.slice(0, 5)}`).join(" · ");
+  }
+
+  _agileWeekLine(weekday) {
+    const day = this._agileDay(weekday);
+    if (!day) return `<div class="week-line"><span>Agile</span><div class="week-track week-unavailable">Not generated yet</div></div>`;
+    const wholeDay = day.fallback.length === 1 && day.fallback[0].from.startsWith("00:00") && day.fallback[0].to.startsWith("24:00");
+    const times = [
+      day.schedule.length ? this._weekRanges(day.schedule) : day.fallback.length ? "" : "Off all day",
+      wholeDay ? "No rates · normal AC schedule" : day.fallback.length ? `Normal AC schedule ${this._weekRanges(day.fallback)}` : "",
+    ].filter(Boolean).join(" · ");
+    return `<div class="week-line"><span>Agile</span><div class="week-track">${this._weekBars(day.fallback, "week-fallback", "Normal AC schedule applies")}${this._weekBars(day.schedule, "cold", "Agile AC")}</div><span class="week-times">${ccEscape(times)}</span></div>`;
+  }
+
+  _weekOverview(now = this._scheduleNow(), agileOnly = false) {
+    const agile = !!this._agile?.enabled;
     return `<div class="week-head"><span>12 AM</span><span>6 AM</span><span>12 PM</span><span>6 PM</span><span>12 AM</span></div>
-      <div class="week-grid"><div class="week-now-area" aria-hidden="true"><span class="week-now-marker" style="left:${now.position}%"></span></div>${CLIMATE_CENTER_DAYS.map((day) => `<div class="week-day"><div class="week-day-name" data-weekday="${day}" aria-current="${day === now.day ? "date" : "false"}">${day.slice(0, 3)}</div><div class="week-lines">${[["heating", "Heat"], ["ac", "AC"]].map(([kind, label]) => {
+      <div class="week-grid"><div class="week-now-area" aria-hidden="true"><span class="week-now-marker" style="left:${now.position}%"></span></div>${CLIMATE_CENTER_DAYS.map((day) => `<div class="week-day"><div class="week-day-name" data-weekday="${day}" aria-current="${day === now.day ? "date" : "false"}">${day.slice(0, 3)}</div><div class="week-lines">${(agileOnly ? [] : [["heating", "Heat"], ["ac", "AC"]]).map(([kind, label]) => {
+        const disabled = agile && kind === "ac";
+        const line = `<div class="week-line${disabled ? ' week-line--disabled" title="Replaced by the Agile AC schedule' : ""}"><span>${label}</span>`;
         const schedule = this._schedules[kind];
-        if (!schedule) return `<div class="week-line"><span>${label}</span><div class="week-track week-unavailable">${this._scheduleLoading ? "Loading…" : "Unavailable"}</div></div>`;
+        if (!schedule) return `${line}<div class="week-track week-unavailable">${this._scheduleLoading ? "Loading…" : "Unavailable"}</div></div>`;
         const blocks = schedule[day] || [];
-        return `<div class="week-line"><span>${label}</span><div class="week-track">${blocks.map((block) => {
-          const minutes = (value) => Number(value.slice(0, 2)) * 60 + Number(value.slice(3, 5));
-          const from = minutes(block.from), to = minutes(block.to);
-          if (!Number.isFinite(from) || !Number.isFinite(to) || to <= from) return "";
-          return `<span class="week-block ${kind === "heating" ? "hot" : "cold"}" style="left:${from / 1440 * 100}%;width:${(to - from) / 1440 * 100}%" title="${ccEscape(`${label} ${block.from.slice(0, 5)}–${block.to.slice(0, 5)}`)}"></span>`;
-        }).join("")}</div><span class="week-times">${ccEscape(blocks.length ? blocks.map((block) => `${block.from.slice(0, 5)}–${block.to.slice(0, 5)}`).join(" · ") : "Off all day")}</span></div>`;
-      }).join("")}</div></div>`).join("")}</div>`;
+        return `${line}<div class="week-track">${this._weekBars(blocks, kind === "heating" ? "hot" : "cold", label)}</div><span class="week-times">${ccEscape(blocks.length ? this._weekRanges(blocks) : "Off all day")}</span></div>`;
+      }).join("")}${agile || agileOnly ? this._agileWeekLine(day) : ""}</div></div>`).join("")}</div>`;
   }
 
   _scheduleTimeControl(day, index, field, value) {
@@ -1015,10 +1076,11 @@ class ClimateControlCenter extends HTMLElement {
     const id = this._scheduleKind === "heating" ? this._config.heating_schedule : this._config.ac_schedule;
     const schedule = this._schedule;
     const now = this._scheduleNow();
+    const locked = this._scheduleKind === "ac" && this._agile?.enabled;
     return `<div class="panel"><div class="section-top"><div><div class="eyebrow">WEEKLY ROUTINE</div><h2>Schedules</h2><p>Separate windows for heating and air conditioning.</p></div></div>
       <section class="week-card"><div class="insight-head"><div><span class="eyebrow">THE WEEK AHEAD</span><h3>Your weekly rhythm</h3></div><div class="graph-key"><span><i class="heat-line"></i>Heating</span><span><i class="ac-line"></i>Air conditioning</span><span><i class="week-now-key"></i><span class="week-now-time">${ccEscape(now.label)}</span></span></div></div><p class="insight-note">Shared schedule windows in Home Assistant’s time zone. Tap Edit to adjust.</p>${this._weekOverview(now)}${Object.entries(this._scheduleErrors).map(([kind, error]) => `<p class="inline-error">${kind === "heating" ? "Heating" : "AC"}: ${ccEscape(error)}</p>`).join("")}<button class="subtle-button" data-action="refresh-data">↻ Refresh schedules</button></section>
       <div class="edit-heading"><div><div class="eyebrow">MAKE A CHANGE</div><h3>Edit a schedule</h3></div><div class="segmented"><button data-action="schedule-kind" data-kind="heating" class="${this._scheduleKind === "heating" ? "selected" : ""}">♨ Heating</button><button data-action="schedule-kind" data-kind="ac" class="${this._scheduleKind === "ac" ? "selected" : ""}">❄ Air conditioning</button></div></div>
-      <div class="schedule-head"><div><b>${ccEscape(this._name(id))}</b><p>${ccEscape(this._value(id))} now · Times use Home Assistant's time zone</p></div>${schedule ? `<div class="schedule-actions"><button class="schedule-secondary" data-action="cancel-schedule" ${this._busy ? "disabled" : ""}>Cancel changes</button><button class="primary" data-action="save-schedule" ${this._busy ? "disabled" : ""}>Save changes</button></div>` : `<button class="primary" data-action="load-schedule" ${this._loading ? "disabled" : ""}>${this._loading ? "Loading…" : "Edit schedule"}</button>`}</div>
+      <div class="schedule-head"><div><b>${ccEscape(this._name(id))}</b><p>${ccEscape(this._value(id))} now · Times use Home Assistant's time zone</p></div>${schedule ? `<div class="schedule-actions"><button class="schedule-secondary" data-action="cancel-schedule" ${this._busy ? "disabled" : ""}>Cancel changes</button><button class="primary" data-action="save-schedule" ${this._busy ? "disabled" : ""}>Save changes</button></div>` : `<button class="primary" data-action="load-schedule" ${this._loading || locked ? "disabled" : ""}>${this._loading ? "Loading…" : "Edit schedule"}</button>`}</div>${this._agile?.enabled ? `<p class="note agile-note">Agile mode is on: AC follows the read-only Agile schedule, and the normal AC schedule is disabled. It only applies when rates are unavailable. Turn Agile off in Setup › Agile to edit it.</p>` : ""}
       ${schedule ? `<div class="days">${CLIMATE_CENTER_DAYS.map((day) => this._scheduleDayView(schedule, day)).join("")}</div><p class="note">Tap a day to edit it. Sliders use five-minute increments; the time field allows other values. Existing times are unchanged until edited. Times use the 24-hour clock; 24:00 is the end of the day. Changes apply only after saving. Existing block data is preserved.</p>` : `<p class="note">UI-managed schedules can be edited here; YAML schedules must be edited in YAML.</p>`}
       </div>`;
   }
@@ -1082,6 +1144,79 @@ class ClimateControlCenter extends HTMLElement {
     }
   }
 
+  _setupTarget(scope, index) {
+    if (scope === "global") return this._setup.draft;
+    if (scope === "agile") return this._setup.draft.agile ||= {};
+    return this._setup.draft[scope][Number(index)];
+  }
+
+  _pruneAgile() {
+    const agile = this._setup.draft.agile;
+    if (agile && Object.values(agile).every((value) => value === "" || (Array.isArray(value) && !value.length))) {
+      delete this._setup.draft.agile;
+    }
+  }
+
+  _agileChanged() {
+    this._pruneAgile();
+    this._setup.error = "";
+    this._setup.message = "";
+    this._invalidatePreview();
+    if (!this._setupDirty() && this._setup.livePreview) this._queuePreview(0);
+    this._render();
+  }
+
+  async _agileRequest(type, extra, message) {
+    const setup = this._setup;
+    this._busy = true;
+    setup.error = "";
+    setup.message = "";
+    this._render();
+    try {
+      const result = await this._hass.callWS({ type, ...extra });
+      if (typeof result?.enabled !== "boolean") throw new Error("The integration did not confirm the Agile change.");
+      this._agile = result;
+      this._nextScheduleCache = null;
+      setup.message = message;
+    } finally {
+      this._busy = false;
+      this._render();
+    }
+  }
+
+  _agileWindows(list, title, description) {
+    const windows = this._setup.draft.agile?.[list] || [];
+    return `<div class="setup-card"><div class="setup-section-head"><div><h3>${title}</h3><p>${description}</p></div><button class="setup-secondary" data-action="agile-add-window" data-list="${list}">＋ Add time</button></div>${windows.map((window, index) => {
+      const data = `data-agile-list="${list}" data-index="${index}"`;
+      const label = `${title} ${index + 1}`;
+      return `<fieldset class="agile-window"><legend>${ccEscape(label)}</legend><div class="agile-days">${CLIMATE_CENTER_DAYS.map((day) => `<label><input type="checkbox" ${data} data-agile-field="day" value="${day}" ${window.days.includes(day) ? "checked" : ""}>${day.slice(0, 3)}</label>`).join("")}</div><div class="agile-times">${["from", "to"].map((field) => `<label class="setup-field"><span>${field === "from" ? "From" : "To"}</span><input type="text" inputmode="numeric" placeholder="HH:MM" aria-label="${label} ${field}" ${data} data-agile-field="${field}" value="${ccEscape(window[field])}"></label>`).join("")}<button class="setup-remove" data-action="agile-remove-window" data-list="${list}" data-index="${index}" aria-label="Remove ${label}">Remove</button></div></fieldset>`;
+    }).join("") || `<p>None added.</p>`}</div>`;
+  }
+
+  _agileSetupView() {
+    const draft = this._setup.draft;
+    const settings = draft.agile || {};
+    const select = (label, key, domain) => this._setupSelect(label, "agile", key, 0, settings[key], [domain]);
+    const agile = this._agile;
+    const dirty = this._setupDirty();
+    const ready = !!agile?.configured && !dirty && !this._busy;
+    const notes = agile?.configured ? [
+      agile.helper_error,
+      ...(agile.days || []).map((day) => ({ ...day, label: day.weekday.charAt(0).toUpperCase() + day.weekday.slice(1) })).flatMap((day) => [
+        day.rates_error ? `${day.label}: ${day.rates_error}` : day.rates_available ? "" : `${day.label}: rates not available yet; the normal AC schedule applies outside must-have and must-not-have times.`,
+        day.clock_change ? `${day.label}: the clocks change, so the schedule helper times are approximate. Control uses exact times.` : "",
+      ]),
+    ].filter(Boolean) : [];
+    const status = !agile ? "Agile status is unavailable. Check the integration is up to date."
+      : !agile.configured ? "Choose all four settings above and save the setup to generate a schedule."
+        : `Agile mode is <b>${agile.enabled ? "on" : "off"}</b> · AC allowed up to ${ccEscape(agile.max_price)}p per kWh${agile.generated_at ? ` · Generated ${ccEscape(new Date(agile.generated_at).toLocaleString())}` : ""}`;
+    return `<div class="setup-card"><div class="setup-section-head"><div><h3>Octopus Agile</h3><p>Run AC units only when electricity is cheap enough, using rate events from the Octopus Energy integration. Select a separate UI-created schedule helper; its times are overwritten.</p></div></div><div class="setup-grid">
+        ${select("Agile AC schedule helper", "schedule", "schedule")}${select("Current day rates", "current_rates", "event")}${select("Next day rates", "next_rates", "event")}<label class="setup-field"><span>Maximum cost (pence per kWh)</span><input type="number" step="0.01" min="-100" max="1000" data-agile-price value="${ccEscape(settings.max_price ?? "")}"></label></div></div>
+      ${this._agileWindows("must_have", "Must have", "AC is always enabled in these times, whatever the price. An end before the start runs overnight.")}
+      ${this._agileWindows("must_not_have", "Must not have", "Scheduled AC is always disabled in these times. Boosts and manual control still work.")}
+      <div class="setup-card"><div class="setup-section-head"><div><h3>Agile AC schedule</h3><p>${status}</p></div><div class="schedule-actions"><button class="setup-secondary" data-action="agile-generate" ${ready ? "" : "disabled"}>Generate schedule</button><button class="primary" data-action="agile-toggle" ${agile?.enabled ? this._busy ? "disabled" : "" : ready ? "" : "disabled"}>${agile?.enabled ? "Disable Agile schedule" : "Enable Agile schedule"}</button></div></div>${dirty ? `<p>Save the setup to apply your changes before generating.</p>` : ""}${notes.map((note) => `<div class="setup-message">${ccEscape(note)}</div>`).join("")}${agile?.configured ? this._weekOverview(this._scheduleNow(), true) : ""}</div>`;
+  }
+
   _importSetup() {
     const fields = ["name", "area_id", "radiator", "heat_target", "heat_boost", "running", "ac", "ac_target", "ac_boost", "sensor", "override", "window", "ac_system", ...CLIMATE_CENTER_AC_SETTINGS];
     const draft = { rooms: [], systems: [] };
@@ -1094,6 +1229,7 @@ class ClimateControlCenter extends HTMLElement {
     draft.rooms = this._config.rooms.map((room) => Object.fromEntries(
       fields.filter((field) => room[field] !== undefined).map((field) => [field, room[field]])
     ));
+    if (this._setup.draft.agile) draft.agile = this._setup.draft.agile;
     this._setup.draft = draft;
     this._setup.selected = 0;
     this._setup.searchQueries = {};
@@ -1126,6 +1262,7 @@ class ClimateControlCenter extends HTMLElement {
       setup.automations = latest.automations;
       setup.controlStatus = latest.control_status;
       setup.handover = latest.handover;
+      await this._refreshAgile();
       setup.message = result.control_enabled
         ? "Configuration saved and applied to active control."
         : "Configuration saved. Automatic control remains in simulation.";
@@ -1276,17 +1413,24 @@ class ClimateControlCenter extends HTMLElement {
       const { pickerScope, pickerField, pickerIndex, pickerKind, pickerDomains } = input.dataset;
       const key = `${pickerScope}:${pickerField}:${pickerIndex}`;
       this._setup.searchQueries[key] = input.value;
-      const target = pickerScope === "global" ? this._setup.draft : this._setup.draft[pickerScope][Number(pickerIndex)];
+      const target = pickerScope === "agile" ? this._setup.draft.agile || {} : this._setupTarget(pickerScope, pickerIndex);
       const result = this._pickerOptions(pickerKind, pickerDomains, target[pickerField], input.value);
       const picker = input.closest("details");
       picker.querySelector("select").innerHTML = result.options;
       picker.querySelector(".setup-picker-hint").textContent = result.hint;
       return;
     }
-    if (!this._setup?.draft || input.tagName !== "INPUT" || !input.dataset.setupScope) return;
-    const { setupScope, field, index } = input.dataset;
-    const target = setupScope === "global" ? this._setup.draft : this._setup.draft[setupScope][Number(index)];
-    target[field] = input.value;
+    if (!this._setup?.draft || input.tagName !== "INPUT") return;
+    if (input.dataset.agilePrice !== undefined) {
+      const agile = this._setup.draft.agile ||= {};
+      if (input.value === "") delete agile.max_price;
+      else agile.max_price = Number(input.value);
+      this._pruneAgile();
+    } else {
+      if (!input.dataset.setupScope) return;
+      const { setupScope, field, index } = input.dataset;
+      this._setupTarget(setupScope, index)[field] = input.value;
+    }
     this._invalidatePreview();
     if (!this._setupDirty() && this._setup.livePreview) this._queuePreview(0);
     this._setup.message = "";
@@ -1609,6 +1753,7 @@ class ClimateControlCenter extends HTMLElement {
     if (!entries.length) return "";
     const timeZone = this._hass?.config?.time_zone;
     const rows = entries.map(({ kind, label, id, equipment }) => {
+      if (kind === "ac" && this._agile?.enabled) return `<div><b>AC:</b> The Agile schedule is in control; see the Agile tab.</div>`;
       const state = this._hass.states?.[id];
       if (!state || !["on", "off"].includes(state.state)) return `<div><b>${label}:</b> Schedule state unavailable.</div>`;
       const raw = state.attributes?.next_event;
@@ -1760,6 +1905,8 @@ class ClimateControlCenter extends HTMLElement {
         ${this._setupPicker("Multisplit system", "rooms", "ac_system", index, room.ac_system, "system")}
         ${this._setupACSetting("Fan mode", "fan_mode", index, room)}${this._setupACSetting("Swing mode", "swing_mode", index, room)}${this._setupACSetting("Horizontal swing mode", "swing_horizontal_mode", index, room)}
       </div><p>Fan and swing settings apply only when the controller starts an AC unit from off. Outside fan/swing changes are accepted until the next start. Commands to the same unit are spaced one second apart.</p></section></div>` : `<div class="empty">Add an area to configure its equipment.</div>`}</div>`;
+    } else if (setup.tab === "agile") {
+      body = this._agileSetupView();
     } else if (setup.tab === "control") {
       const automations = setup.automations || [];
       const candidates = automations.filter((item) => item.candidate);
@@ -1797,7 +1944,7 @@ class ClimateControlCenter extends HTMLElement {
         return `<div class="setup-pause"><div><b>${ccEscape(device.name)}</b><small>${ccEscape(label)}</small></div><button class="setup-secondary" data-action="setup-exclusion" data-id="${ccEscape(device.id)}" ${this._busy || this._setupDirty() || !canChange ? "disabled" : ""}>${live ? record ? "Resume schedule" : "Pause schedule" : record ? "Clear simulation" : "Simulate pause"}</button></div>`;
       }).join("") || `<p>No configured devices yet.</p>`}</div></div>`;
     }
-    return `<section class="setup-overlay" role="dialog" aria-modal="true" aria-label="Climate setup">${heading}<div class="setup-tabs">${[["global", "Shared"], ["systems", "Multisplits"], ["rooms", "Areas"], ["preview", "Preview"], ["control", "Control"]].map(([key, label]) => `<button data-action="setup-tab" data-tab="${key}" class="${setup.tab === key ? "selected" : ""}" ${setup.tab === key ? 'aria-current="page"' : ""}>${label}</button>`).join("")}</div>${setup.error ? `<div class="setup-alert" role="alert">${ccEscape(setup.error)}</div>` : ""}${setup.message ? `<div class="setup-message">${ccEscape(setup.message)}</div>` : ""}<div class="setup-body">${body}</div><div class="setup-footer"><span>${this._setupDirty() ? "Unsaved changes" : setup.revision ? "Setup saved" : "No setup saved yet"}</span><button class="primary" data-action="setup-save" ${this._busy || !this._setupDirty() ? "disabled" : ""}>Save setup</button></div></section>`;
+    return `<section class="setup-overlay" role="dialog" aria-modal="true" aria-label="Climate setup">${heading}<div class="setup-tabs">${[["global", "Shared"], ["systems", "Multisplits"], ["rooms", "Areas"], ["agile", "Agile"], ["preview", "Preview"], ["control", "Control"]].map(([key, label]) => `<button data-action="setup-tab" data-tab="${key}" class="${setup.tab === key ? "selected" : ""}" ${setup.tab === key ? 'aria-current="page"' : ""}>${label}</button>`).join("")}</div>${setup.error ? `<div class="setup-alert" role="alert">${ccEscape(setup.error)}</div>` : ""}${setup.message ? `<div class="setup-message">${ccEscape(setup.message)}</div>` : ""}<div class="setup-body">${body}</div><div class="setup-footer"><span>${this._setupDirty() ? "Unsaved changes" : setup.revision ? "Setup saved" : "No setup saved yet"}</span><button class="primary" data-action="setup-save" ${this._busy || !this._setupDirty() ? "disabled" : ""}>Save setup</button></div></section>`;
   }
 
   _overrideDialog() {
@@ -1911,6 +2058,26 @@ class ClimateControlCenter extends HTMLElement {
         this._setup.tab = tab;
         this._render();
         if (tab === "preview") await this._refreshActionHistory();
+        if (tab === "agile") {
+          await this._refreshAgile();
+          this._render();
+        }
+      } else if (action === "agile-add-window") {
+        const list = button.dataset.list;
+        const agile = this._setup.draft.agile ||= {};
+        const [from, to] = list === "must_have" ? ["05:00", "06:00"] : ["16:00", "19:00"];
+        (agile[list] ||= []).push({ days: [...CLIMATE_CENTER_DAYS], from, to });
+        this._agileChanged();
+      } else if (action === "agile-remove-window") {
+        this._setup.draft.agile[button.dataset.list].splice(Number(index), 1);
+        this._agileChanged();
+      } else if (action === "agile-generate") {
+        await this._agileRequest("climate_control_center/agile/generate", {}, "Agile schedule generated.");
+      } else if (action === "agile-toggle") {
+        const enabled = !this._agile?.enabled;
+        if (this._setup.controlStatus?.enabled && !confirm(`${enabled ? "Switch AC to the Agile schedule" : "Return AC to the normal schedule"}? Equipment may operate immediately.`)) return;
+        await this._agileRequest("climate_control_center/agile/enable", { enabled },
+          enabled ? "Agile schedule enabled." : "Agile schedule disabled.");
       } else if (action === "setup-import") {
         if (this._setupDirty() && !confirm("Replace your unsaved setup changes?")) return;
         this._importSetup();
@@ -2110,9 +2277,27 @@ class ClimateControlCenter extends HTMLElement {
       this._render();
       return;
     }
+    if (input.dataset.agileList !== undefined && this._setup?.draft) {
+      const { agileList, agileField, index } = input.dataset;
+      const window = this._setup.draft.agile[agileList][Number(index)];
+      if (agileField === "day") {
+        const days = new Set(window.days);
+        if (input.checked) days.add(input.value);
+        else days.delete(input.value);
+        window.days = CLIMATE_CENTER_DAYS.filter((day) => days.has(day));
+      } else if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(input.value) && !(agileField === "to" && input.value === "24:00")) {
+        this._setup.error = "Use a 24-hour time such as 06:30; an end time may also be 24:00.";
+        this._render();
+        return;
+      } else {
+        window[agileField] = input.value;
+      }
+      this._agileChanged();
+      return;
+    }
     if (input.dataset.setupScope && this._setup?.draft) {
       const { setupScope, field, index } = input.dataset;
-      const target = setupScope === "global" ? this._setup.draft : this._setup.draft[setupScope][Number(index)];
+      const target = this._setupTarget(setupScope, index);
       const picker = input.closest?.("details.setup-picker");
       if (picker) {
         picker.open = false;
@@ -2132,6 +2317,7 @@ class ClimateControlCenter extends HTMLElement {
       if (setupScope === "rooms" && field === "ac") {
         CLIMATE_CENTER_AC_SETTINGS.forEach((key) => delete target[key]);
       }
+      if (setupScope === "agile") this._pruneAgile();
       this._setup.error = "";
       this._setup.message = "";
       this._invalidatePreview();
@@ -2218,7 +2404,7 @@ ClimateControlCenter.styles = `
   .workspace main{display:block}.space-heading{margin-bottom:14px}.device-grid{flex:none}.device{min-height:190px;padding:16px 18px}.device .target{margin:12px 0}.target strong{font-size:30px}.device .boost{margin-top:auto}.stepper button{width:44px;height:44px}.boost{min-height:44px}.device .entity{padding:9px 0}.icon-btn{min-width:44px;min-height:44px}
   .space-insights{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);gap:12px;margin-top:12px}.insight,.week-card,.history-tile{min-width:0;background:var(--h-surface-2,#f4eee8);border:1px solid var(--h-border,#e9e1d8);border-radius:18px;padding:16px}.insight-head{display:flex;justify-content:space-between;align-items:flex-start;gap:10px}.insight-head h3,.edit-heading h3{margin-top:5px;font-size:16px;letter-spacing:-.02em}.caption{font-size:10px;font-weight:800;letter-spacing:.08em;color:var(--h-muted,#8c8278);white-space:nowrap}.insight-note{font-size:11px;margin:9px 0 12px}.graph{display:flex;gap:6px;height:100px;margin-top:12px}.graph-scale{display:flex;flex-direction:column;justify-content:space-between;color:var(--h-muted,#8c8278);font-size:10px;padding:4px 0}.graph svg{width:100%;height:100%;overflow:visible}.graph svg path{fill:none;stroke-width:2.5;vector-effect:non-scaling-stroke;stroke-linejoin:round}.graph svg .graph-grid{stroke:var(--h-border,#ddd);stroke-width:1}.graph svg .room-line{stroke:var(--h-sage,#6f9273)}.graph svg .heat-line{stroke:var(--h-accent,#d4774f);stroke-dasharray:5 3}.graph svg .ac-line{stroke:var(--h-sky,#5f8fb4);stroke-dasharray:5 3}.graph-footer{display:flex;justify-content:space-between;align-items:center;gap:6px;color:var(--h-muted,#8c8278);font-size:10px;margin:5px 0 10px}.graph-footer b{padding:0 3px}.graph-key{display:flex;flex-wrap:wrap;gap:10px;color:var(--h-muted,#8c8278);font-size:10px;font-weight:700}.graph-key span,.history-legend span{white-space:nowrap}.graph-key i,.history-legend i{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:5px}.graph-key .room-line{background:var(--h-sage,#6f9273)}.graph-key .heat-line{background:var(--h-accent,#d4774f)}.graph-key .ac-line{background:var(--h-sky,#5f8fb4)}.chart-empty{min-height:80px;display:grid;place-items:center;text-align:center;color:var(--h-muted,#8c8278);font-size:12px}
   .activity-stack{display:grid;gap:6px;margin-top:8px}.activity-row,.outlook-row{display:grid;grid-template-columns:56px 1fr;align-items:center;gap:8px;color:var(--h-muted,#8c8278);font-size:11px;font-weight:700}.activity-track,.outlook-track{height:12px;position:relative;overflow:hidden;border-radius:99px;background:repeating-linear-gradient(45deg,transparent,transparent 4px,#8883 4px,#8883 8px)}.activity-track .segment{height:100%}.outlook-row{margin-top:13px}.outlook-track{height:14px;background:var(--h-border,#e2dbd3)}.outlook-track span{position:absolute;height:100%;border-radius:99px}.outlook-message{font-size:11px;color:var(--h-muted,#8c8278)}.details{display:block;flex:none;margin-top:12px}
-  .week-card{margin-bottom:20px}.week-head{display:flex;justify-content:space-between;margin:20px 0 6px 73px;font-size:10px;color:var(--h-muted,#8c8278)}.week-grid{display:grid;gap:5px}.week-day{display:grid;grid-template-columns:40px 1fr;gap:7px;align-items:center}.week-day-name{text-transform:capitalize;font-size:12px;font-weight:800}.week-lines{display:grid;gap:3px}.week-line{display:grid;grid-template-columns:26px 1fr;gap:0;align-items:center;font-size:10px;color:var(--h-muted,#8c8278)}.week-track{height:15px;position:relative;overflow:hidden;border-radius:5px;background:linear-gradient(to right,transparent 24.9%,var(--h-border,#ddd) 25%,transparent 25.2%,transparent 49.9%,var(--h-border,#ddd) 50%,transparent 50.2%,transparent 74.9%,var(--h-border,#ddd) 75%,transparent 75.2%),var(--h-surface,#fff)}.week-unavailable{font-size:9px;padding-left:4px}.week-block{position:absolute;top:2px;bottom:2px;border-radius:4px;min-width:2px}.subtle-button{margin-top:10px;min-height:44px;border:0;background:transparent;color:var(--h-accent,#d4774f);font-weight:700}.edit-heading{display:flex;justify-content:space-between;align-items:center;gap:12px}.segmented button{min-height:44px}.day button{width:44px;height:44px}.block input{min-height:44px}.block button{min-height:44px;min-width:32px}.block input{width:calc((100% - 58px)/2)}
+  .week-card{margin-bottom:20px}.week-head{display:flex;justify-content:space-between;margin:20px 0 6px 73px;font-size:10px;color:var(--h-muted,#8c8278)}.week-grid{display:grid;gap:5px}.week-day{display:grid;grid-template-columns:40px 1fr;gap:7px;align-items:center}.week-day-name{text-transform:capitalize;font-size:12px;font-weight:800}.week-lines{display:grid;gap:3px}.week-line{display:grid;grid-template-columns:26px 1fr;gap:0;align-items:center;font-size:10px;color:var(--h-muted,#8c8278)}.week-track{height:15px;position:relative;overflow:hidden;border-radius:5px;background:linear-gradient(to right,transparent 24.9%,var(--h-border,#ddd) 25%,transparent 25.2%,transparent 49.9%,var(--h-border,#ddd) 50%,transparent 50.2%,transparent 74.9%,var(--h-border,#ddd) 75%,transparent 75.2%),var(--h-surface,#fff)}.week-unavailable{font-size:9px;padding-left:4px}.week-block{position:absolute;top:2px;bottom:2px;border-radius:4px;min-width:2px}.week-fallback{background:repeating-linear-gradient(45deg,var(--h-muted,#8c8278) 0 2px,transparent 2px 6px);opacity:.45}.week-line--disabled{opacity:.4;filter:grayscale(1)}.agile-note{margin:0 0 10px}.agile-window{margin:14px 0 0;border:1px solid var(--h-border,#e9e1d8);border-radius:12px;padding:10px 12px;min-width:0}.agile-window legend{font-size:12px;font-weight:750}.agile-days{display:flex;flex-wrap:wrap;gap:4px 12px;text-transform:capitalize;font-size:12px}.agile-days label{display:flex;align-items:center;gap:4px;min-height:32px}.agile-times{display:flex;align-items:flex-end;flex-wrap:wrap;gap:8px;margin-top:8px}.agile-times .setup-field{flex:1 1 90px}.subtle-button{margin-top:10px;min-height:44px;border:0;background:transparent;color:var(--h-accent,#d4774f);font-weight:700}.edit-heading{display:flex;justify-content:space-between;align-items:center;gap:12px}.segmented button{min-height:44px}.day button{width:44px;height:44px}.block input{min-height:44px}.block button{min-height:44px;min-width:32px}.block input{width:calc((100% - 58px)/2)}
   .history-page{height:100%;min-height:0;display:flex;flex-direction:column}.history-page .section-top{flex:none}.history-legend{display:flex;gap:14px;flex-wrap:wrap;color:var(--h-muted,#8c8278);font-size:11px;margin-bottom:12px}.history-scroll{flex:1;min-height:0;overflow:auto;padding-right:4px}.history-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:12px;align-content:start}.history-tile .graph{height:100px}.history-current{font-size:22px;font-weight:800;letter-spacing:-.04em}.boiler-tile .activity-row{margin-top:25px}.history-page>.note{flex:none;margin:8px 0 0}.inline-error{font-size:12px;color:var(--error-color,#a83232);margin:8px 0}
   .room-label small{white-space:normal;line-height:1.35}.room-label b{font-size:14px}.room-reading strong{font-size:16px}.activity-row,.outlook-row{font-size:12px}.outlook-times{margin-top:5px;font-size:11px;color:var(--h-muted,#8c8278);line-height:1.4}.week-head{margin-right:230px}.week-line{grid-template-columns:36px minmax(100px,1fr) 220px;gap:6px;min-height:24px}.week-track{height:18px}.week-times{font-size:11px;padding-left:4px}.week-day-name{font-size:13px}.week-day{grid-template-columns:40px 1fr}
   @container (max-width: 900px){.space-insights{grid-template-columns:1fr}.workspace{grid-template-columns:minmax(200px,.8fr) minmax(0,2fr)}}

@@ -3,7 +3,7 @@
 import asyncio
 from copy import deepcopy
 from datetime import datetime, timezone
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from homeassistant.core import CoreState, HomeAssistant, valid_entity_id
@@ -113,6 +113,7 @@ class ExclusionStore:
         *,
         timezone_name: str,
         now: datetime,
+        agile_start: Callable[[datetime], datetime | None] | None = None,
     ) -> dict[str, Any]:
         """Exclude an entity until its next predictable period."""
         _entity_id(entity_id, "climate")
@@ -122,7 +123,10 @@ class ExclusionStore:
         signature = schedule_signature(schedule)
         reason = None
         try:
-            next_start = next_period_start(schedule, after=now, local_timezone=zone)
+            next_start = (
+                agile_start(now) if agile_start
+                else next_period_start(schedule, after=now, local_timezone=zone)
+            )
         except AmbiguousSchedulePeriod:
             next_start = None
             reason = "clock_change"
@@ -190,6 +194,27 @@ class ExclusionStore:
             if changed:
                 await self._save(records)
             return deepcopy(records), issues
+
+    async def async_resume(
+        self, schedule_id: str, signature: str, *, occurred_at: datetime,
+        devices: frozenset[str], timezone_name: str,
+    ) -> list[str]:
+        """Resume unchanged pauses when a replacement schedule starts a period."""
+        occurred_at = _utc(occurred_at)
+        async with self._lock:
+            records = self._loaded()
+            resumed = [
+                entity_id for entity_id, record in records.items()
+                if record["schedule"] == schedule_id and entity_id in devices
+                and occurred_at > _timestamp(record["created_at"])
+                and record["timezone"] == timezone_name
+                and record["signature"] == signature
+            ]
+            if resumed:
+                for entity_id in resumed:
+                    del records[entity_id]
+                await self._save(records)
+            return resumed
 
     async def async_observe_period_start(
         self, schedule_id: str, schedule: Mapping[str, Any], *,

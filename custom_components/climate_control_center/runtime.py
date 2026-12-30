@@ -10,6 +10,7 @@ from .exclusions import ExclusionStore
 from .storage import AutomationSelectionStore, ConfigurationStore, HandoverStore
 
 if TYPE_CHECKING:
+    from .agile import AgileManager
     from .controller import Controller
     from .transition_monitor import TransitionMonitor
 
@@ -28,3 +29,4 @@ class RuntimeData:
     stop_monitor: Callable[[], Awaitable[None]] | None = None
     transition_monitor: "TransitionMonitor | None" = None
     controller: "Controller | None" = None
+    agile: "AgileManager | None" = None

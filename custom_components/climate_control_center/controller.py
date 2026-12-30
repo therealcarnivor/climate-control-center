@@ -272,7 +272,7 @@ class Controller:
                     if disable_legacy:
                         _validate_configuration(snapshot["configuration"])
                         observations = await self._runtime.control_state.async_snapshot()
-                        states = {state.entity_id: state for state in self._hass.states.async_all()}
+                        states = self._states()
                         plan = self._plan(snapshot["configuration"], {}, observations, states)
                         if plan.issues:
                             raise ValueError("Resolve preview issues before enabling control: " + "; ".join(plan.issues))
@@ -385,7 +385,7 @@ class Controller:
             manual_modes = deepcopy(handover.get("manual_modes", {}))
             pending_modes = deepcopy(handover.get("pending_modes", {}))
             for entity_id, manual in list(manual_modes.items()):
-                schedule = self._hass.states.get(manual["schedule"])
+                schedule = self._schedule_state(manual["schedule"])
                 if (
                     manual.get("boot") == self._boot_id
                     and schedule is not None and schedule.state in ("on", "off")
@@ -422,7 +422,7 @@ class Controller:
                     del manual_modes[entity_id]
             if manual_modes != handover.get("manual_modes", {}) or pending_modes != handover.get("pending_modes", {}):
                 await self._runtime.handover.async_set_mode_state(pending_modes, manual_modes)
-            states = {state.entity_id: state for state in self._hass.states.async_all()}
+            states = self._states()
             plan = self._plan(
                 configuration, exclusions if recovering else {}, observations, states,
                 manual_modes, self._ac_settings,
@@ -440,7 +440,7 @@ class Controller:
                 if self._runtime.transition_monitor:
                     self._runtime.transition_monitor.refresh()
                 observations = await self._runtime.control_state.async_snapshot()
-                states = {state.entity_id: state for state in self._hass.states.async_all()}
+                states = self._states()
                 plan = self._plan(configuration, {}, observations, states, ac_settings=self._ac_settings)
                 if plan.issues:
                     raise ValueError("Resolve preview issues before enabling control: " + "; ".join(plan.issues))
@@ -560,8 +560,32 @@ class Controller:
             unsubscribe()
         self._auto_recovery_unsubscribers.clear()
 
+    def _states(self) -> dict[str, State]:
+        states = {state.entity_id: state for state in self._hass.states.async_all()}
+        if self._runtime.agile:
+            self._runtime.agile.apply(states)
+        return states
+
+    def _schedule_state(self, entity_id: str) -> State | None:
+        state = self._hass.states.get(entity_id)
+        return self._runtime.agile.effective(entity_id, state) if self._runtime.agile else state
+
+    @callback
+    def observe_schedule(self, event: Event[EventStateChangedData]) -> None:
+        """Handle a transition of the Agile schedule standing in for the AC schedule."""
+        if self._enabled:
+            self._handle_state_changed(event)
+        else:
+            self._queue_auto_recovery()
+
     @callback
     def _state_changed(self, event: Event[EventStateChangedData]) -> None:
+        if self._runtime.agile and self._runtime.agile.owns(event.data["entity_id"]):
+            return
+        self._handle_state_changed(event)
+
+    @callback
+    def _handle_state_changed(self, event: Event[EventStateChangedData]) -> None:
         entity_id = event.data["entity_id"]
         if entity_id not in self._relevant:
             return
@@ -1859,7 +1883,7 @@ class Controller:
                     if configured is None or configured[0] != pending["schedule"]:
                         raise ValueError(f"{entity_id}: schedule configuration changed; review control")
                     state = self._hass.states.get(entity_id)
-                    schedule = self._hass.states.get(pending["schedule"])
+                    schedule = self._schedule_state(pending["schedule"])
                     if state is None or state.state not in ("off", "heat", "cool"):
                         raise ValueError(f"{entity_id}: requested mode is not confirmed")
                     if configured[1] == "radiator" and state.state == "cool":
@@ -2053,7 +2077,7 @@ class Controller:
                     raise ValueError("Control changed during configuration; review and try again")
                 exclusions = await self._runtime.exclusions.async_load()
                 observations = await self._runtime.control_state.async_snapshot()
-                states = {state.entity_id: state for state in self._hass.states.async_all()}
+                states = self._states()
                 plan = self._plan(
                     configuration, exclusions, observations, states,
                     self._manual_modes, self._ac_settings,
@@ -2129,7 +2153,7 @@ class Controller:
                     raise ValueError("A timed override requires an unshared override helper")
                 state = self._hass.states.get(entity_id)
                 schedule_id = configuration.get("ac_schedule")
-                schedule = self._hass.states.get(schedule_id) if schedule_id else None
+                schedule = self._schedule_state(schedule_id) if schedule_id else None
                 helper = self._hass.states.get(room.get("override")) if room.get("override") else None
                 current = self._manual_modes.get(entity_id)
                 if not current and (helper is None or helper.state != "on"):
@@ -2194,7 +2218,7 @@ class Controller:
                 room = next((item for item in configuration["rooms"] if item.get("ac") == entity_id), None)
                 if room is None or configuration.get("ac_schedule") != mode["schedule"]:
                     raise ValueError(f"{entity_id}: timed override configuration changed")
-                schedule = self._hass.states.get(mode["schedule"])
+                schedule = self._schedule_state(mode["schedule"])
                 if schedule is None or schedule.state not in ("on", "off"):
                     raise ValueError(f"{mode['schedule']}: schedule unavailable at override expiry")
                 version = self._mode_version
@@ -2352,7 +2376,7 @@ class Controller:
             _validate_configuration(configuration)
             exclusions = await self._runtime.exclusions.async_load()
             observations = await self._runtime.control_state.async_snapshot()
-            states = {state.entity_id: state for state in self._hass.states.async_all()}
+            states = self._states()
             for entity_id in observed_boost_ends(configuration, observations, exclusions, states):
                 state = states.get(entity_id)
                 if state is not None and state.state == "off":
@@ -2406,7 +2430,7 @@ class Controller:
                 or action.entity_id in self._recovery_holds
             ):
                 return False
-            latest = {state.entity_id: state for state in self._hass.states.async_all()}
+            latest = self._states()
             if self.target_action_held(action, configuration, observations, latest):
                 return False
             return action in self._plan(

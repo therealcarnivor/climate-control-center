@@ -2066,3 +2066,44 @@ test("history uses room names without repeating the space label", () => {
   assert.match(html, /<h3>Bedroom 1<\/h3>/);
   assert.doesNotMatch(html, /YOUR SPACE/);
 });
+
+test("Agile mode greys out the AC schedule and shows the generated schedule read-only", () => {
+  const card = makeCard();
+  const today = new Date().toLocaleDateString("en-US", { weekday: "long", timeZone: "UTC" }).toLowerCase();
+  card._hass.config = { time_zone: "UTC" };
+  card._hass.states[card._config.ac_schedule] = { state: "off", attributes: {} };
+  card._schedules = { heating: {}, ac: { [today]: [{ from: "00:00:00", to: "24:00:00" }] } };
+  card._agile = { configured: true, enabled: true, days: [{ weekday: today,
+    schedule: [{ from: "00:00:00", to: "24:00:00" }], fallback: [] }] };
+  card._scheduleKind = "ac";
+
+  const html = card._scheduleView();
+  assert.match(html, /week-line--disabled" title="Replaced by the Agile AC schedule"><span>AC</);
+  assert.match(html, /<span>Agile<\/span>/);
+  assert.match(html, /data-action="load-schedule" disabled/);
+  assert.equal(card._acScheduleState(), "on");
+
+  card._agile.days[0] = { weekday: today, schedule: [], fallback: [{ from: "00:00:00", to: "24:00:00" }] };
+  assert.equal(card._acScheduleState(), "off");
+  assert.deepEqual(JSON.parse(JSON.stringify(card._effectiveAcSchedule()[today])), [{ from: "00:00:00", to: "24:00:00" }]);
+  assert.match(card._scheduleView(), /No rates · normal AC schedule/);
+});
+
+test("Agile setup edits windows, prunes empty settings and gates generation on saving", async () => {
+  const card = makeCard();
+  card._setup = { tab: "agile", draft: { rooms: [], systems: [] }, searchQueries: {}, previewGeneration: 0 };
+  card._setup.snapshot = JSON.stringify(card._setup.draft);
+
+  await click(card, { action: "agile-add-window", list: "must_have" });
+  card._change({ target: { dataset: { agileList: "must_have", agileField: "day", index: "0" }, value: "monday", checked: false } });
+  card._change({ target: { dataset: { agileList: "must_have", agileField: "to", index: "0" }, value: "24:00" } });
+  const [entry] = card._setup.draft.agile.must_have;
+  assert.equal(entry.days.includes("monday"), false);
+  assert.equal(entry.to, "24:00");
+
+  card._agile = { configured: true, enabled: false, max_price: 15, days: [] };
+  assert.match(card._agileSetupView(), /data-action="agile-generate" disabled/);
+  await click(card, { action: "agile-remove-window", list: "must_have", index: "0" });
+  assert.equal("agile" in card._setup.draft, false);
+  assert.match(card._agileSetupView(), /data-action="agile-generate" >/);
+});

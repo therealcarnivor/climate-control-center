@@ -54,6 +54,8 @@ class TransitionMonitor:
         self._configuration = deepcopy(snapshot["configuration"])
         self._revision = snapshot["revision"]
         self._configured_at = dt_util.utcnow()
+        if self._runtime.agile:
+            self._runtime.agile.update_configuration(self._configuration)
         if self._unsubscribe_reported is not None:
             self._unsubscribe_reported()
         devices = [
@@ -93,6 +95,8 @@ class TransitionMonitor:
                         observations.append((room[device], room[boost], state.state, now))
         schedule_id = self._configuration.get("ac_schedule")
         schedule = self._hass.states.get(schedule_id) if schedule_id else None
+        if schedule_id and self._runtime.agile:
+            schedule = self._runtime.agile.effective(schedule_id, schedule)
         schedule_state = schedule.state if schedule else None
         heat_id = self._configuration.get("heating_schedule")
         heat_schedule = self._hass.states.get(heat_id) if heat_id else None
@@ -123,7 +127,22 @@ class TransitionMonitor:
         ))
 
     @callback
+    def set_ac_schedule_state(self, state: str | None) -> None:
+        """Adopt a replacement schedule state without observing a transition."""
+        self._enqueue("schedule", state)
+
+    @callback
+    def observe_schedule(self, event: Event[EventStateChangedData]) -> None:
+        self._observe_state(event)
+
+    @callback
     def _state_changed(self, event: Event[EventStateChangedData]) -> None:
+        if self._runtime.agile and self._runtime.agile.owns(event.data["entity_id"]):
+            return
+        self._observe_state(event)
+
+    @callback
+    def _observe_state(self, event: Event[EventStateChangedData]) -> None:
         new = event.data["new_state"]
         if new is None or new.last_updated < self._configured_at:
             return
@@ -230,6 +249,8 @@ class TransitionMonitor:
                         await self._observe_multisplit(key)
                     if schedule_state == "off":
                         await self._clear_manual(configuration, exclusions, now)
+                elif kind == "schedule":
+                    self._schedule_state = payload
                 elif kind == "reported":
                     entity_id, occurred_at = payload
                     await self._runtime.control_state.async_record_manual_change(

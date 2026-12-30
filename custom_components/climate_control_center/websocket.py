@@ -38,6 +38,9 @@ def register_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, resume_control)
     websocket_api.async_register_command(hass, review_command)
     websocket_api.async_register_command(hass, resolve_target)
+    websocket_api.async_register_command(hass, get_agile_status)
+    websocket_api.async_register_command(hass, generate_agile_schedule)
+    websocket_api.async_register_command(hass, set_agile_enabled)
 
 
 def _runtime(hass: HomeAssistant) -> RuntimeData:
@@ -160,6 +163,70 @@ async def set_manual_override_end(
         connection.send_error(msg["id"], "invalid_override", str(err))
         return
     connection.send_result(msg["id"], {"until": until})
+
+
+def _agile_start(runtime: RuntimeData, schedule_id: str):
+    agile = runtime.agile
+    return agile.next_on_start if agile and agile.owns(schedule_id) else None
+
+
+@websocket_api.websocket_command({"type": "climate_control_center/agile/status"})
+@websocket_api.async_response
+async def get_agile_status(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """Return the generated Agile schedule to users who can read the AC schedule."""
+    runtime = _runtime(hass)
+    async with runtime.lock:
+        configuration = (await runtime.configuration.async_load())["configuration"]
+    ac_schedule = configuration.get("ac_schedule")
+    if not connection.user.is_admin and not (
+        ac_schedule and connection.user.permissions.check_entity(ac_schedule, POLICY_READ)
+    ):
+        connection.send_result(msg["id"], {"configured": False, "enabled": False})
+        return
+    connection.send_result(msg["id"], runtime.agile.status() if runtime.agile else {
+        "configured": False, "enabled": False,
+    })
+
+
+@websocket_api.websocket_command({"type": "climate_control_center/agile/generate"})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def generate_agile_schedule(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """Regenerate the schedule and its helper from the current rates."""
+    agile = _runtime(hass).agile
+    try:
+        if agile is None:
+            raise ValueError("Agile mode is not available")
+        await agile.async_generate()
+    except ValueError as err:
+        connection.send_error(msg["id"], "invalid_agile", str(err))
+        return
+    connection.send_result(msg["id"], agile.status())
+
+
+@websocket_api.websocket_command({
+    "type": "climate_control_center/agile/enable",
+    "enabled": bool,
+})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def set_agile_enabled(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """Switch the AC between the normal and Agile schedules."""
+    agile = _runtime(hass).agile
+    try:
+        if agile is None:
+            raise ValueError("Agile mode is not available")
+        await agile.async_set_enabled(msg["enabled"])
+    except ValueError as err:
+        connection.send_error(msg["id"], "invalid_agile", str(err))
+        return
+    connection.send_result(msg["id"], agile.status())
 
 
 def _device_schedules(configuration: dict[str, Any]) -> dict[str, str]:
@@ -366,6 +433,8 @@ async def _preview(hass: HomeAssistant, runtime: RuntimeData) -> dict[str, Any]:
         if record and boost["review"] and boost["review"]["excluded_at"] == record["created_at"]:
             issues.append(f"{entity_id}: boost may have ended while tracking was interrupted; review before control")
     states = {state.entity_id: state for state in hass.states.async_all()}
+    if runtime.agile:
+        runtime.agile.apply(states)
     boost_ended = observed_boost_ends(snapshot["configuration"], observations, records, states)
     captured_at = dt_util.utcnow()
     window_holds, window_opened = observed_windows(observations)
@@ -495,6 +564,7 @@ async def set_exclusion(
                 record = await runtime.exclusions.async_exclude(
                     msg["entity_id"], schedule_id, schedule,
                     timezone_name=hass.config.time_zone, now=dt_util.utcnow(),
+                    agile_start=_agile_start(runtime, schedule_id),
                 )
             else:
                 await runtime.exclusions.async_include(msg["entity_id"])
@@ -574,6 +644,7 @@ async def set_live_pause(
             record = await runtime.exclusions.async_exclude(
                 msg["entity_id"], schedule_id, schedule,
                 timezone_name=hass.config.time_zone, now=dt_util.utcnow(),
+                agile_start=_agile_start(runtime, schedule_id),
             )
         else:
             await runtime.exclusions.async_include(msg["entity_id"])

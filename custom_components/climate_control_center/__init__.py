@@ -7,6 +7,7 @@ from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.typing import ConfigType
 
 from .action_history import ActionHistory
+from .agile import AgileManager
 from .card import async_register_card
 from .const import DOMAIN
 from .control_state import ControlStateStore
@@ -48,6 +49,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     runtime = RuntimeData(store, exclusions, control_state, handover, automation_selection, action_history)
     monitor = ExclusionMonitor(hass, runtime)
     runtime.stop_monitor = monitor.async_stop
+    runtime.agile = AgileManager(hass, runtime)
+    try:
+        await runtime.agile.async_load(snapshot["configuration"])
+    except ValueError as err:
+        await monitor.async_stop()
+        raise ConfigEntryError(f"Invalid stored climate settings: {err}") from err
     runtime.transition_monitor = TransitionMonitor(hass, runtime, snapshot)
     runtime.controller = Controller(hass, runtime, recovery_required=handover_record["active"])
     hass.data[DOMAIN] = runtime
@@ -69,6 +76,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     await runtime.transition_monitor.async_stop()
         finally:
             try:
+                if runtime.agile:
+                    await runtime.agile.async_stop()
                 if runtime.stop_monitor:
                     await runtime.stop_monitor()
             finally:
