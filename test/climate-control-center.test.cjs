@@ -2086,7 +2086,7 @@ test("Agile mode greys out the AC schedule and shows the generated schedule read
   card._agile.days[0] = { weekday: today, schedule: [], fallback: [{ from: "00:00:00", to: "24:00:00" }] };
   assert.equal(card._acScheduleState(), "off");
   assert.deepEqual(JSON.parse(JSON.stringify(card._effectiveAcSchedule()[today])), [{ from: "00:00:00", to: "24:00:00" }]);
-  assert.match(card._scheduleView(), /No rates · normal AC schedule/);
+  assert.match(card._scheduleView(), /No rates · Non Agile/);
 
   card._agile.enabled = false;
   assert.doesNotMatch(card._scheduleView(), /<span>Agile<\/span>/);
