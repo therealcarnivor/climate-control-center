@@ -30,6 +30,11 @@ function ccHistoryValue(points, time, interpolate = false) {
   return current.value + (next.value - current.value) * fraction * fraction * (3 - 2 * fraction);
 }
 
+// Preheating and defrosting are stages of a heating cycle, not separate modes.
+function ccHvacAction(action) {
+  return ["preheating", "defrosting"].includes(action) ? "heating" : action;
+}
+
 function ccRadiatorActivity(device, running, hasRunning) {
   if (hasRunning) {
     if (["heat", "heating"].includes(running?.state)) return "heating";
@@ -656,7 +661,8 @@ class ClimateControlCenter extends HTMLElement {
       if (!Number.isFinite(from) || !Number.isFinite(to) || to <= from) return "";
       const state = runningId ? ccRadiatorActivity(null, point, true)
         : ["unknown", "unavailable"].includes(point.state) ? "unknown" : point.attributes?.hvac_action || (point.state === "off" ? "off" : "unknown");
-      const color = state === "heating" ? "hot" : state === "cooling" ? "cold" : ["idle", "off"].includes(state) ? "idle" : "unknown";
+      const heating = ccHvacAction(state) === "heating";
+      const color = heating ? "hot" : state === "cooling" ? "cold" : ["idle", "off"].includes(state) ? "idle" : "unknown";
       return `<span class="segment ${color}" style="left:${(from - start) / (end - start) * 100}%;width:${(to - from) / (end - start) * 100}%" title="${ccEscape(state)}"></span>`;
     }).join("");
     return `<div class="activity-row"><span>${ccEscape(label)}</span><div class="activity-track" aria-label="${ccEscape(label)} activity over 12 hours">${segments}</div></div>`;
@@ -733,7 +739,7 @@ class ClimateControlCenter extends HTMLElement {
     for (const id of unique) {
       const state = this._state(id);
       const action = getAction ? getAction(id)
-        : this._available(id) ? state?.attributes?.hvac_action || (state?.state === "off" ? "off" : "") : "";
+        : this._available(id) ? ccHvacAction(state?.attributes?.hvac_action) || (state?.state === "off" ? "off" : "") : "";
       if (activeActions.includes(action)) active++;
       else if (action === "idle") idle++;
       else if (!["idle", "off", "heating", "cooling", "drying", "fan"].includes(action)) unknown++;
@@ -1811,7 +1817,7 @@ class ClimateControlCenter extends HTMLElement {
   _previewDeviceStatus(state) {
     if (!state || ["unknown", "unavailable"].includes(state.state)) return "unknown";
     if (state.state === "off") return "off";
-    const action = state.attributes?.hvac_action || state.state;
+    const action = ccHvacAction(state.attributes?.hvac_action) || state.state;
     if (action === "heating" || action === "heat") return "heat";
     if (action === "cooling" || action === "cool") return "cool";
     return ["off", "idle"].includes(action) ? action : "unknown";

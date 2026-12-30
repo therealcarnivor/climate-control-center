@@ -2060,6 +2060,18 @@ test("areas show connected entities without a collapsed disclosure", () => {
   assert.doesNotMatch(html, /YOUR AREA/);
 });
 
+test("preheating and defrosting AC units count as heating, not unknown", () => {
+  const card = makeCard();
+  const [first, second] = card._config.rooms.map((room) => room.ac);
+  card._hass.states[first] = { state: "heat", attributes: { hvac_action: "preheating" } };
+  card._hass.states[second] = { state: "heat", attributes: { hvac_action: "defrosting" } };
+
+  const summary = card._equipmentSummary([first, second], ["heating"]);
+  assert.equal(summary.active, 2);
+  assert.equal(summary.unknown, 0);
+  assert.equal(card._previewDeviceStatus(card._hass.states[first]), "heat");
+});
+
 test("history uses room names without repeating the space label", () => {
   const card = makeCard();
   const html = card._historyView();
