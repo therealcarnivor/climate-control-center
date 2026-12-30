@@ -97,6 +97,10 @@
       };
     };
     let automationSelection = { revision: 0, automations: [] };
+    let notifications = { revision: 0, targets: [], available: [
+      { id: "notify.mobile_app_preview_phone", name: "Preview Phone" },
+      { id: "notify.mobile_app_wall_tablet", name: "Wall Tablet" },
+    ] };
     const previewStatus = () => ({ enabled: previewHandover.active, recovery_required: false, external_review_required: false, recovery_holds: [], issues: [], last_error: null });
     const previewAutomations = () => Object.entries(states).filter(([id]) => id.startsWith("automation.")).map(([id, state]) => ({
       entity_id: id, name: state.attributes.friendly_name, state: state.state, candidate: true, name_match: true, devices: [],
@@ -119,7 +123,11 @@
             .flatMap(room => [room.radiator, room.ac].filter(Boolean))
             .map(id => [id, { paused: previewHandover.active && !!setupExclusions[id], manual: false }])),
         };
-        if (message.type === "climate_control_center/configuration") return { configuration: structuredClone(setup), revision: setupRevision, exclusions: structuredClone(setupExclusions), handover: structuredClone(previewHandover), control_enabled: previewHandover.active, control_status: previewStatus(), automations: previewAutomations(), automation_selection: structuredClone(automationSelection) };
+        if (message.type === "climate_control_center/configuration") return { configuration: structuredClone(setup), revision: setupRevision, exclusions: structuredClone(setupExclusions), handover: structuredClone(previewHandover), control_enabled: previewHandover.active, control_status: previewStatus(), automations: previewAutomations(), automation_selection: structuredClone(automationSelection), notifications: structuredClone(notifications) };
+        if (message.type === "climate_control_center/notifications/save") {
+          notifications = { ...notifications, revision: message.revision + 1, targets: [...message.targets] };
+          return { revision: notifications.revision, targets: [...notifications.targets] };
+        }
         if (message.type === "climate_control_center/automation_selection/save") {
           if (message.revision !== automationSelection.revision) throw new Error("Automation choices changed elsewhere.");
           automationSelection = { revision: message.revision + 1, automations: [...message.automations] };

@@ -12,6 +12,7 @@ from .storage import AutomationSelectionStore, ConfigurationStore, HandoverStore
 if TYPE_CHECKING:
     from .agile import AgileManager
     from .controller import Controller
+    from .notifications import NotificationStore, ReviewNotifier
     from .transition_monitor import TransitionMonitor
 
 
@@ -30,3 +31,5 @@ class RuntimeData:
     transition_monitor: "TransitionMonitor | None" = None
     controller: "Controller | None" = None
     agile: "AgileManager | None" = None
+    notifications: "NotificationStore | None" = None
+    notifier: "ReviewNotifier | None" = None

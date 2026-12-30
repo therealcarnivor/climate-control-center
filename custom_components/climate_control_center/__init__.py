@@ -14,6 +14,7 @@ from .control_state import ControlStateStore
 from .controller import Controller
 from .exclusions import ExclusionStore
 from .exclusion_monitor import ExclusionMonitor
+from .notifications import NotificationStore, ReviewNotifier
 from .runtime import RuntimeData
 from .storage import AutomationSelectionStore, ConfigurationStore, HandoverStore
 from .transition_monitor import TransitionMonitor
@@ -57,6 +58,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         raise ConfigEntryError(f"Invalid stored climate settings: {err}") from err
     runtime.transition_monitor = TransitionMonitor(hass, runtime, snapshot)
     runtime.controller = Controller(hass, runtime, recovery_required=handover_record["active"])
+    runtime.notifications = NotificationStore(hass)
+    runtime.notifier = ReviewNotifier(hass, runtime.notifications, runtime.controller)
+    runtime.notifier.async_start()
     hass.data[DOMAIN] = runtime
     if handover_record["active"] and hass.state in (CoreState.not_running, CoreState.starting):
         runtime.controller.start_auto_recovery(snapshot["configuration"], tuple(handover_record["legacy"]))
@@ -67,6 +71,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Remove access to the configuration when the entry is unloaded."""
     runtime = hass.data.pop(DOMAIN, None)
     if isinstance(runtime, RuntimeData):
+        if runtime.notifier:
+            runtime.notifier.async_stop()
         try:
             try:
                 if runtime.controller:

@@ -1736,6 +1736,48 @@ test("dashboard control flags refresh without resetting configuration and discar
   assert.match(card._error, /offline/);
 });
 
+test("outside review alert appears only when required and opens the review", async () => {
+  const card = makeCard();
+  let required = false;
+  card._hass.callWS = async (message) => message.type === "climate_control_center/dashboard_configuration"
+    ? { configured: true, revision: 1, control_overrides: {}, review_required: required,
+      configuration: { systems: [], rooms: [] } }
+    : { revision: 1, configuration: { systems: [], rooms: [] }, handover: { active: true, legacy: [] },
+      control_status: { enabled: true, external_review_required: true, pending_targets: {} } };
+  await card._refreshSharedConfiguration();
+  card._render();
+  assert.doesNotMatch(card.shadowRoot.innerHTML, /data-action="review-open"/);
+  required = true;
+  await card._refreshSharedConfiguration();
+  assert.match(card.shadowRoot.innerHTML, /data-action="review-open"/);
+  await click(card, { action: "review-open" });
+  assert.equal(card._setup.tab, "control");
+  assert.match(card.shadowRoot.innerHTML, /<section class="control-review"/);
+});
+
+test("notification devices can be added and removed from the control tab", async () => {
+  const card = makeCard(), saves = [];
+  card._hass.callWS = async (message) => {
+    if (message.type === "climate_control_center/notifications/save") {
+      saves.push(message.targets);
+      return { revision: message.revision + 1, targets: message.targets };
+    }
+    return { revision: 1, configuration: { systems: [], rooms: [] }, handover: { active: false, legacy: [] },
+      control_status: { enabled: false },
+      notifications: { revision: 0, targets: ["notify.gone"], available: [{ id: "notify.phone", name: "Phone" }] } };
+  };
+  await click(card, { action: "setup-open" });
+  card._setup.tab = "control";
+  card._render();
+  const html = card.shadowRoot.innerHTML;
+  assert.ok(html.indexOf("setup-toggle-notifications") < html.indexOf("Equipment control"));
+  assert.match(html, /notify\.gone · Unavailable/);
+  card.shadowRoot.querySelector = () => ({ value: "notify.phone" });
+  await click(card, { action: "notification-add" });
+  await click(card, { action: "notification-remove", id: "notify.gone" });
+  assert.deepEqual(JSON.parse(JSON.stringify(saves)), [["notify.gone", "notify.phone"], ["notify.phone"]]);
+});
+
 test("the dashboard clock also refreshes live control indicators", () => {
   const card = makeCard(), timers = [];
   const originalInterval = context.setInterval;

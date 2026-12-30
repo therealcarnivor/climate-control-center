@@ -14,6 +14,7 @@ from homeassistant.util import dt as dt_util
 
 from .configuration import AC_START_SETTINGS, configured_entities
 from .const import DOMAIN
+from .notifications import available_targets, review_required as review_is_required
 from .planner import Action, build_plan, observed_boost_ends, observed_windows
 from .runtime import RuntimeData
 from .schedule_periods import schedule_signature
@@ -26,6 +27,7 @@ def register_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, get_dashboard_configuration)
     websocket_api.async_register_command(hass, save_configuration)
     websocket_api.async_register_command(hass, save_automation_selection)
+    websocket_api.async_register_command(hass, save_notifications)
     websocket_api.async_register_command(hass, preview_configuration)
     websocket_api.async_register_command(hass, get_action_history)
     websocket_api.async_register_command(hass, set_exclusion)
@@ -264,8 +266,13 @@ async def get_configuration(
         exclusions = await runtime.exclusions.async_load()
         handover = await runtime.handover.async_load()
         automation_selection = await runtime.automation_selection.async_load()
+    try:
+        notifications = {**await runtime.notifications.async_load(), "available": available_targets(hass)}
+    except ValueError:
+        notifications = None
     connection.send_result(msg["id"], {
         **result, "exclusions": exclusions, "control_enabled": _control_enabled(runtime),
+        "notifications": notifications,
         "control_status": _control_status(runtime), "handover": handover,
         "automation_selection": automation_selection,
         "automations": _discover_automations(hass, result["configuration"]),
@@ -285,6 +292,8 @@ async def get_dashboard_configuration(
         manual_modes = runtime.controller.manual_modes if _control_enabled(runtime) and runtime.controller else {}
         if not _control_enabled(runtime):
             exclusions = {}
+        # Reviews are resolved in Setup, which only administrators can open.
+        review_required = bool(connection.user.is_admin) and review_is_required(runtime.controller)
     configuration = snapshot["configuration"]
 
     def readable(entity_id: str | None) -> bool:
@@ -335,6 +344,7 @@ async def get_dashboard_configuration(
         "revision": snapshot["revision"], "configured": snapshot["revision"] > 0,
         "configuration": result,
         "control_overrides": control_overrides,
+        "review_required": review_required,
     })
 
 
@@ -376,6 +386,28 @@ async def save_automation_selection(
     """Save administrator choices without changing control or equipment."""
     try:
         result = await _runtime(hass).automation_selection.async_save(msg["automations"], msg["revision"])
+    except ConfigurationConflict as err:
+        connection.send_error(msg["id"], "conflict", str(err))
+        return
+    except ValueError as err:
+        connection.send_error(msg["id"], "invalid_selection", str(err))
+        return
+    connection.send_result(msg["id"], result)
+
+
+@websocket_api.websocket_command({
+    "type": "climate_control_center/notifications/save",
+    "revision": int,
+    "targets": [str],
+})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def save_notifications(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """Save the devices alerted when a review is waiting."""
+    try:
+        result = await _runtime(hass).notifications.async_save(msg["targets"], msg["revision"])
     except ConfigurationConflict as err:
         connection.send_error(msg["id"], "conflict", str(err))
         return

@@ -405,6 +405,16 @@ Discovery may miss indirect, template-based, or newly added controllers. A
 new installation may have no competing automation. Saved selections persist;
 missing saved automations must be restored or deselected.
 
+When an outside command is waiting for review, administrators see a **Review**
+alert beside **Home** in the card header. Press it to go straight to the review
+section. The alert is hidden when there is nothing to review and can take up to
+30 seconds to appear.
+
+To be alerted on a phone or tablet, open **Setup → Control → Notifications**,
+choose a Home Assistant notification device and press **Add device**. **Remove**
+takes it off the list; changes save straight away. One alert is sent when a new
+review has been waiting for about a minute, and no more until it is cleared.
+
 Choose **Stop control and restore automations** to stop live control and restore
 the confirmed pre-handover states. Stopping waits for in-flight actions.
 Restoration can operate equipment, so check it and other controllers first.

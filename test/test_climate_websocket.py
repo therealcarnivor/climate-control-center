@@ -506,6 +506,20 @@ class ConfigurationApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["configuration"]["occupancy"], "")
         self.assertEqual(result["configuration"]["heating_schedule"], "schedule.heat")
 
+    async def test_dashboard_flags_outstanding_review_for_administrators_only(self):
+        config = {"occupancy": "input_boolean.occupied", "rooms": []}
+        await self.command("climate_control_center/configuration/save", revision=0, configuration=config)
+        fake = SimpleNamespace(
+            enabled=True, manual_modes={}, external_review_required=False,
+            pending_targets={"input_number.room": {}}, pending_modes={},
+        )
+        permission = Mock(return_value=True)
+        with patch.object(self.hass.data["climate_control_center"], "controller", fake):
+            for is_admin, expected in ((True, True), (False, False)):
+                self.connection.user = SimpleNamespace(is_admin=is_admin, permissions=SimpleNamespace(check_entity=permission))
+                await self.command("climate_control_center/dashboard_configuration")
+                self.assertIs(self.connection.send_result.call_args.args[1]["review_required"], expected)
+
     async def test_dashboard_returns_start_settings_only_for_readable_ac(self):
         config = {
             "occupancy": "input_boolean.occupied", "ac_schedule": "schedule.ac",
