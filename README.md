@@ -414,6 +414,7 @@ To be alerted on a phone or tablet, open **Setup → Control → Notifications**
 choose a Home Assistant notification device and press **Add device**. **Remove**
 takes it off the list; changes save straight away. One alert is sent when a new
 review has been waiting for about a minute, and no more until it is cleared.
+After a restart, nothing is sent for about 90 seconds while entities load.
 
 Choose **Stop control and restore automations** to stop live control and restore
 the confirmed pre-handover states. Stopping waits for in-flight actions.

@@ -6,7 +6,8 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.core import CoreState, HomeAssistant, callback, valid_entity_id
-from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.event import async_call_later, async_track_time_interval
+from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.storage import Store
 
 from .storage import ConfigurationConflict
@@ -18,6 +19,8 @@ _LOGGER = logging.getLogger(__name__)
 
 # A review must survive two checks, so outside changes that confirm themselves stay quiet.
 CHECK_INTERVAL = timedelta(seconds=30)
+# With the second check one interval later, the first alert is about 90 seconds after startup.
+START_DELAY = timedelta(seconds=60)
 TITLE = "Climate Control Center"
 MESSAGE = "An outside command is waiting for review. Open the climate dashboard and press Review."
 
@@ -101,14 +104,27 @@ class ReviewNotifier:
         self._store = store
         self._controller = controller
         self._checks = 0
+        self._cancel_started = None
         self._unsubscribe = None
 
     @callback
     def async_start(self) -> None:
+        """Ignore startup noise while entities load, then check regularly."""
+        self._cancel_started = async_at_started(self._hass, self._async_wait)
+
+    @callback
+    def _async_wait(self, _hass: HomeAssistant) -> None:
+        self._unsubscribe = async_call_later(self._hass, START_DELAY, self._async_begin)
+
+    async def _async_begin(self, _now: datetime) -> None:
         self._unsubscribe = async_track_time_interval(self._hass, self.async_check, CHECK_INTERVAL)
+        await self.async_check()
 
     @callback
     def async_stop(self) -> None:
+        if self._cancel_started:
+            self._cancel_started()
+            self._cancel_started = None
         if self._unsubscribe:
             self._unsubscribe()
             self._unsubscribe = None

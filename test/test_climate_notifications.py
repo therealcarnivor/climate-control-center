@@ -1,9 +1,13 @@
+import asyncio
+from datetime import timedelta
 import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from homeassistant.core import HomeAssistant
 
+from custom_components.climate_control_center import notifications
 from custom_components.climate_control_center.notifications import (
     NotificationStore,
     ReviewNotifier,
@@ -52,6 +56,21 @@ class ReviewNotificationTests(unittest.IsolatedAsyncioTestCase):
         await self.check(False)
         await self.check(True, times=2)
         self.assertEqual(len(self.calls), 4)
+
+    async def test_nothing_is_sent_during_the_startup_delay(self):
+        await self.store.async_save(["notify.mobile_app_phone"], 0)
+        self.controller.external_review_required = True
+        with (
+            patch.object(notifications, "START_DELAY", timedelta(seconds=0.3)),
+            patch.object(notifications, "CHECK_INTERVAL", timedelta(seconds=0.05)),
+        ):
+            self.notifier.async_start()
+            self.addCleanup(self.notifier.async_stop)
+            await asyncio.sleep(0.15)
+            self.assertEqual(self.calls, [])
+            await asyncio.sleep(0.5)
+        self.notifier.async_stop()
+        self.assertEqual(len(self.calls), 1)
 
     async def test_devices_are_listed_and_saved_with_revision_checks(self):
         self.assertEqual(
