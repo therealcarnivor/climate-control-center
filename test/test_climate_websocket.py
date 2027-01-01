@@ -909,7 +909,21 @@ class ConfigurationApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.hass.states.get("automation.unselected").state, "on")
         self.assertEqual(set(calls[-1].data["entity_id"]), {legacy[0], legacy[2]})
 
-    async def test_recorded_interrupted_recovery_cannot_be_resumed_without_rollback(self):
+    async def test_recovery_release_requires_confirmation_and_forwards_review_snapshot(self):
+        runtime = self.hass.data["climate_control_center"]
+        values = {
+            "entity_id": "climate.room", "expected_state": "off",
+            "expected_updated": "2027-01-01T15:10:32+00:00",
+        }
+        with patch.object(runtime.controller, "async_release_recovery_after_review", new=AsyncMock()) as release:
+            await self.command("climate_control_center/control/release_recovery", confirmed=False, **values)
+            self.assertEqual(self.connection.send_error.call_args.args[1], "confirmation_required")
+            release.assert_not_awaited()
+            await self.command("climate_control_center/control/release_recovery", confirmed=True, **values)
+            release.assert_awaited_once_with(*values.values())
+            self.assertFalse(self.connection.send_result.call_args.args[1]["control_status"]["enabled"])
+
+    async def test_recorded_interrupted_recovery_requires_review_before_resume(self):
         runtime = self.hass.data["climate_control_center"]
         legacy = ("automation.heat", "automation.ac", "automation.boiler")
         await runtime.handover.async_arm(legacy, 0)
@@ -923,6 +937,15 @@ class ConfigurationApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.connection.send_error.call_args.args[1], "handover_rejected")
         self.assertIn("interrupted radiator recovery", self.connection.send_error.call_args.args[2])
         self.assertFalse(runtime.controller.enabled)
+        self.hass.states.async_set("climate.room", "off", {"temperature": 7})
+        state = self.hass.states.get("climate.room")
+        await self.command(
+            "climate_control_center/control/release_recovery", confirmed=True,
+            entity_id=state.entity_id, expected_state=state.state,
+            expected_updated=state.last_updated.isoformat(),
+        )
+        self.assertFalse(self.connection.send_result.call_args.args[1]["control_status"]["enabled"])
+        self.assertNotIn("pending_recovery", await runtime.handover.async_snapshot())
         await self.command("climate_control_center/control/stop", confirmed=True, restore_automations=True)
         self.assertEqual(await runtime.handover.async_snapshot(), {"active": False})
         self.assertEqual(self.connection.send_result.call_args.args[1]["manual_automations"], list(legacy))

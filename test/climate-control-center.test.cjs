@@ -1027,6 +1027,75 @@ test("in-card review confirms the displayed outside-command snapshot first", asy
   assert.doesNotMatch(card.shadowRoot.innerHTML, /data-kind="retry" disabled/);
 });
 
+test("interrupted radiator recovery can be reviewed and released without stopping control", async () => {
+  const card = makeCard(), messages = [];
+  const id = "climate.room", updated = "2027-01-01T15:10:32.000Z";
+  let holds = [id];
+  card._hass.states[id] = { state: "off", last_updated: updated, attributes: { temperature: 7 } };
+  card._hass.callWS = async (message) => {
+    messages.push(message);
+    if (message.type === "climate_control_center/configuration") return {
+      revision: 1, configuration: { systems: [], rooms: [] }, exclusions: {},
+      control_status: { enabled: true, recovery_required: false, recovery_holds: holds },
+      handover: { active: true, legacy: [], revision: 1 }, automations: [],
+      automation_selection: { revision: 0, automations: [] },
+    };
+    if (message.type === "climate_control_center/control/release_recovery") {
+      holds = [];
+      return { control_status: { enabled: true, recovery_holds: [] } };
+    }
+    throw new Error(`Unexpected ${message.type}`);
+  };
+  const previousConfirm = context.confirm;
+  let confirmation = "";
+  context.confirm = (message) => { confirmation = message; return true; };
+  try {
+    await click(card, { action: "setup-open" });
+    await click(card, { action: "setup-tab", tab: "control" });
+    assert.match(card.shadowRoot.innerHTML, /Review and release radiator/);
+    assert.match(card.shadowRoot.innerHTML, /Reported mode: off · Reported target: 7/);
+    await click(card, { action: "control-release-recovery", id });
+    const request = messages.find((message) => message.type.endsWith("/release_recovery"));
+    assert.equal(request.confirmed, true);
+    assert.equal(request.entity_id, id);
+    assert.equal(request.expected_state, "off");
+    assert.equal(request.expected_updated, updated);
+    assert.match(confirmation, /may operate it immediately/);
+    assert.doesNotMatch(card.shadowRoot.innerHTML, /Review and release radiator/);
+    assert.equal(messages.some((message) => message.type.endsWith("/stop")), false);
+  } finally {
+    context.confirm = previousConfirm;
+  }
+});
+
+test("a stopped handover offers radiator review before resuming", async () => {
+  const card = makeCard(), id = "climate.room";
+  let pending = true;
+  card._hass.states[id] = {
+    state: "off", last_updated: "2027-01-01T15:10:32Z", attributes: { temperature: 7 },
+  };
+  card._hass.callWS = async (message) => {
+    if (message.type === "climate_control_center/configuration") return {
+      revision: 1, configuration: { systems: [], rooms: [] }, exclusions: {},
+      control_status: { enabled: false, recovery_required: true, recovery_holds: [] },
+      handover: { active: true, legacy: [], revision: 1, ...(pending ? { pending_recovery: id } : {}) },
+      automations: [], automation_selection: { revision: 0, automations: [] },
+    };
+    if (message.type === "climate_control_center/control/release_recovery") {
+      pending = false;
+      return { control_status: { enabled: false, recovery_required: true, recovery_holds: [] } };
+    }
+    throw new Error(`Unexpected ${message.type}`);
+  };
+  await click(card, { action: "setup-open" });
+  await click(card, { action: "setup-tab", tab: "control" });
+  assert.match(card.shadowRoot.innerHTML, /Review and release radiator/);
+  assert.doesNotMatch(card.shadowRoot.innerHTML, /data-action="control-resume"/);
+  await click(card, { action: "control-release-recovery", id });
+  assert.match(card.shadowRoot.innerHTML, /data-action="control-resume"/);
+  assert.doesNotMatch(card.shadowRoot.innerHTML, /Review and release radiator/);
+});
+
 test("handover selects only explicitly checked automations and reports restoration", async () => {
   const card = makeCard(), messages = [];
   const legacy = ["automation.heat", "automation.ac", "automation.boiler", "automation.other"];

@@ -218,6 +218,30 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(float(self.hass.states.get("input_number.target").state), 19)
         self.assertEqual(self.hass.states.get("climate.room").attributes["temperature"], 19)
 
+    async def test_frost_target_report_as_radiator_turns_on_is_not_ingested(self):
+        self.hass.states.async_set("schedule.heat", "off")
+        await self.controller.async_activate(LEGACY)
+        await self.hass.async_block_till_done()
+        self.hass.states.async_set(
+            "climate.room", "heat", {"temperature": 7, "temperature_unit": "\u00b0C", "hvac_action": "idle"},
+        )
+        await self.hass.async_block_till_done()
+        self.assertEqual(float(self.hass.states.get("input_number.target").state), 21)
+        self.assertFalse(self.controller.pending_targets)
+
+    @without_state_reports
+    async def test_explicit_user_frost_target_on_turn_on_is_still_tracked(self):
+        self.hass.states.async_set("schedule.heat", "off")
+        await self.controller.async_activate(LEGACY)
+        await self.hass.async_block_till_done()
+        self.hass.states.async_set(
+            "climate.room", "heat",
+            {"temperature": 7, "temperature_unit": "\u00b0C", "hvac_action": "idle"},
+            context=Context(user_id="user"),
+        )
+        await self.hass.async_block_till_done()
+        self.assertEqual(self.controller.pending_targets["input_number.target"]["value"], 7)
+
     async def test_radiator_helper_state_change_is_ingested_without_service_call(self):
         await self.controller.async_activate(LEGACY)
         await self.hass.async_block_till_done()
@@ -3221,6 +3245,40 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         await stop
         self.assertEqual(restored, [LEGACY[0]])
 
+    async def test_frost_target_report_during_recovery_does_not_interrupt_or_change_target(self):
+        self.hass.states.async_set(
+            "climate.room", "heat",
+            {"temperature": 21, "temperature_unit": "\u00b0C", "hvac_action": "idle", "current_temperature": 18}
+        )
+        self.hass.states.async_set("sensor.running", "idle")
+        async with self.runtime.lock:
+            snapshot = await self.runtime.configuration.async_load()
+            config = snapshot["configuration"]
+            config["rooms"][0]["running"] = "sensor.running"
+            saved = await self.runtime.configuration.async_save(config, snapshot["revision"])
+            self.runtime.transition_monitor.update_configuration(saved)
+        await self.hass.async_block_till_done()
+
+        async def delay():
+            await self.hass.async_block_till_done()
+            state = self.hass.states.get("climate.room")
+            self.hass.states.async_set(
+                state.entity_id, "off", {**state.attributes, "temperature": 7},
+            )
+            await self.hass.async_block_till_done()
+
+        with (
+            patch("custom_components.climate_control_center.planner.radiator_recovery_needed", return_value=True),
+            patch("custom_components.climate_control_center.executor._recovery_delay", delay),
+        ):
+            await self.controller.async_activate(LEGACY)
+            await self.hass.async_block_till_done()
+        self.assertEqual(self.hass.states.get("climate.room").state, "heat")
+        self.assertEqual(float(self.hass.states.get("input_number.target").state), 21)
+        self.assertFalse(self.controller.pending_targets)
+        self.assertFalse(self.controller.recovery_holds)
+        self.assertNotIn("pending_recovery", await self.runtime.handover.async_snapshot())
+
     async def test_interrupted_recovery_does_not_immediately_reenable_radiator(self):
         self.hass.states.async_set(
             "climate.room", "heat", {"temperature": 21, "hvac_action": "idle", "current_temperature": 18}
@@ -3263,6 +3321,83 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("recovery was interrupted" in issue for issue in self.controller.issues))
         record = await self.runtime.handover.async_snapshot()
         self.assertEqual(record["pending_recovery"], "climate.room")
+        state = self.hass.states.get("climate.room")
+        with self.assertRaisesRegex(ValueError, "Review outside commands"):
+            await self.controller.async_release_recovery_after_review(
+                state.entity_id, state.state, state.last_updated.isoformat(),
+            )
+        await self.controller.async_resume_after_external_review()
+        await self.hass.async_block_till_done()
+        self.assertEqual(self.hass.states.get("climate.room").state, "off")
+        state = self.hass.states.get("climate.room")
+        await self.controller.async_release_recovery_after_review(
+            state.entity_id, state.state, state.last_updated.isoformat(),
+        )
+        await self.hass.async_block_till_done()
+        self.assertTrue(self.controller.enabled)
+        self.assertEqual(self.hass.states.get("climate.room").state, "heat")
+        self.assertFalse(self.controller.recovery_holds)
+        self.assertNotIn("pending_recovery", await self.runtime.handover.async_snapshot())
+
+    async def test_recovery_review_keeps_hold_when_state_changes(self):
+        self.hass.states.async_set("schedule.heat", "off")
+        await self.controller.async_activate(LEGACY)
+        await self.hass.async_block_till_done()
+        await self.runtime.handover.async_mark_recovery("climate.room")
+        self.controller._recovery_holds.add("climate.room")
+        state = self.hass.states.get("climate.room")
+        original_updated = state.last_updated.isoformat()
+        self.hass.states.async_set("climate.room", "off", {"temperature": 7})
+        await self.hass.async_block_till_done()
+        with self.assertRaisesRegex(ValueError, "state changed"):
+            await self.controller.async_release_recovery_after_review(
+                "climate.room", "off", original_updated,
+            )
+        self.assertEqual((await self.runtime.handover.async_snapshot())["pending_recovery"], "climate.room")
+
+        state = self.hass.states.get("climate.room")
+        clear = self.runtime.handover.async_clear_recovery
+
+        async def change_during_save(entity_id):
+            await clear(entity_id)
+            self.hass.states.async_set("climate.room", "off", {"temperature": 8})
+            await asyncio.sleep(0)
+
+        with patch.object(self.runtime.handover, "async_clear_recovery", change_during_save):
+            with self.assertRaisesRegex(ValueError, "Control changed"):
+                await self.controller.async_release_recovery_after_review(
+                    state.entity_id, state.state, state.last_updated.isoformat(),
+                )
+        self.assertTrue(self.controller.enabled)
+        self.assertIn("climate.room", self.controller.recovery_holds)
+        self.assertEqual((await self.runtime.handover.async_snapshot())["pending_recovery"], "climate.room")
+
+    async def test_cancelled_recovery_review_preserves_the_recorded_hold(self):
+        self.hass.states.async_set("schedule.heat", "off")
+        await self.controller.async_activate(LEGACY)
+        await self.hass.async_block_till_done()
+        await self.runtime.handover.async_mark_recovery("climate.room")
+        self.controller._recovery_holds.add("climate.room")
+        state = self.hass.states.get("climate.room")
+        clear = self.runtime.handover.async_clear_recovery
+        entered, finish = asyncio.Event(), asyncio.Event()
+
+        async def delayed_clear(entity_id):
+            entered.set()
+            await finish.wait()
+            await clear(entity_id)
+
+        with patch.object(self.runtime.handover, "async_clear_recovery", delayed_clear):
+            task = asyncio.create_task(self.controller.async_release_recovery_after_review(
+                state.entity_id, state.state, state.last_updated.isoformat(),
+            ))
+            await asyncio.wait_for(entered.wait(), 2)
+            task.cancel()
+            finish.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertIn("climate.room", self.controller.recovery_holds)
+        self.assertEqual((await self.runtime.handover.async_snapshot())["pending_recovery"], "climate.room")
 
     async def test_radiator_recovery_is_recorded_before_turn_off_and_survives_reload(self):
         self.hass.states.async_set(
@@ -3303,6 +3438,15 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
             await self.controller.async_resume_handover_after_review()
         self.assertFalse(self.controller.enabled)
         self.assertEqual(self.calls, [])
+        state = self.hass.states.get("climate.room")
+        await self.controller.async_release_recovery_after_review(
+            state.entity_id, state.state, state.last_updated.isoformat(),
+        )
+        self.assertNotIn("pending_recovery", await self.runtime.handover.async_snapshot())
+        self.assertFalse(self.controller.enabled)
+        await self.controller.async_resume_handover_after_review()
+        await self.hass.async_block_till_done()
+        self.assertTrue(self.controller.enabled)
 
     async def test_failed_radiator_recovery_remains_held_and_recorded(self):
         self.hass.states.async_set(

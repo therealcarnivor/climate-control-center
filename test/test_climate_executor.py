@@ -343,6 +343,42 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, ExecutionResult.RECOVERY_INTERRUPTED)
         self.assertEqual([call.data["hvac_mode"] for call in self.calls], ["off"])
 
+    async def test_other_off_state_changes_interrupt_recovery(self):
+        for attributes, context in (
+            ({"temperature": 7, "temperature_unit": "\u00b0C"}, Context(user_id="user")),
+            ({"temperature": 8, "temperature_unit": "\u00b0C"}, Context()),
+            ({"temperature": 7, "temperature_unit": "\u00b0C", "hvac_action": "heating"}, Context()),
+            ({"temperature": 7, "temperature_unit": "\u00b0F"}, Context()),
+        ):
+            with self.subTest(attributes=attributes, user=context.user_id):
+                self.hass.states.async_set(
+                    "climate.room", "heat", {"temperature": 21, "temperature_unit": "\u00b0C"},
+                )
+                self.calls.clear()
+                self.executor.enable()
+
+                @callback
+                def mode_service(call):
+                    self.calls.append(call)
+                    self.hass.states.async_set(
+                        call.data["entity_id"], call.data["hvac_mode"],
+                        {"temperature": 21, "temperature_unit": "\u00b0C"}, context=call.context,
+                    )
+
+                self.hass.services.async_register("climate", "set_hvac_mode", mode_service)
+
+                async def delay():
+                    await self.hass.async_block_till_done()
+                    self.hass.states.async_set("climate.room", "off", attributes, context=context)
+                    await self.hass.async_block_till_done()
+
+                with patch("custom_components.climate_control_center.executor._recovery_delay", delay):
+                    result = await self.executor.async_execute(
+                        Action("climate.room", "recover_radiator"), lambda _: True
+                    )
+                self.assertEqual(result, ExecutionResult.RECOVERY_INTERRUPTED)
+                self.assertEqual([call.data["hvac_mode"] for call in self.calls], ["off"])
+
     async def test_manual_service_without_state_report_interrupts_recovery(self):
         self.executor.enable()
 

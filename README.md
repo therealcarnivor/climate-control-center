@@ -324,6 +324,12 @@ A configured radiator running-state sensor that is unavailable or unknown is
 warned about and assumed idle for boiler demand. Stuck-TRV recovery is
 unavailable for that reading.
 
+Some radiators report a 7 °C frost-protection target when switched off. An
+unattributed report of that target while switching on is not saved as the room
+target. During stuck-TRV recovery, a target-only change to 7 °C while the
+radiator remains off does not interrupt recovery; explicit user actions and
+other state changes still require the usual checks.
+
 
 ### Agile tab (Octopus Agile mode)
 
@@ -409,6 +415,13 @@ When an outside command is waiting for review, administrators see a **Review**
 alert beside **Home** in the card header. Press it to go straight to the review
 section. The alert is hidden when there is nothing to review and can take up to
 30 seconds to appear.
+
+For an interrupted radiator recovery while control is active, open
+**Setup → Control**, check the radiator and any outside commands, then choose
+**Review and release radiator**. This releases only that radiator's hold;
+control remains active and may operate it immediately. A stopped handover
+can use the same review after a reload; then choose **Resume after review**
+to resume the handover.
 
 To be alerted on a phone or tablet, open **Setup → Control → Notifications**,
 choose a Home Assistant notification device and press **Add device**. **Remove**

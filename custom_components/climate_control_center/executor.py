@@ -11,8 +11,8 @@ from enum import StrEnum
 from math import isfinite
 from typing import Any
 
-from homeassistant.const import ATTR_DOMAIN, EVENT_CALL_SERVICE
-from homeassistant.core import Context, Event, HomeAssistant, callback, valid_entity_id
+from homeassistant.const import ATTR_DOMAIN, EVENT_CALL_SERVICE, UnitOfTemperature
+from homeassistant.core import Context, Event, HomeAssistant, State, callback, valid_entity_id
 from homeassistant.helpers.event import (
     async_track_state_change_event,
     async_track_state_report_event,
@@ -92,6 +92,14 @@ async def _recovery_delay() -> None:
         await asyncio.sleep(remaining)
 
 
+def is_frost_target(state: State) -> bool:
+    """Recognize the 7-degree Celsius target some radiators report while off."""
+    return (
+        state.attributes.get("temperature_unit") == UnitOfTemperature.CELSIUS
+        and state.attributes.get("temperature") == 7
+    )
+
+
 class ActionExecutor:
     """Guard actions and serialize each AC unit behind a disabled interlock.
 
@@ -107,6 +115,7 @@ class ActionExecutor:
         self._enabled = False
         self._generation = 0
         self._lock = asyncio.Lock()
+        self._recovering: str | None = None
         self._contexts: deque[str] = deque(maxlen=256)
         self._ac_entities: frozenset[str] = frozenset()
         self._last_ac_call: dict[str, float] = {}
@@ -132,6 +141,25 @@ class ActionExecutor:
     def owns_context(self, context: Context) -> bool:
         """Identify state updates carrying a recent executor service context."""
         return context.id in self._contexts
+
+    @callback
+    def is_recovery_off_target_report(self, event: Event) -> bool:
+        """Identify a 7-degree frost-target report while recovery has the radiator off."""
+        if event.data.get("entity_id") != self._recovering or event.context.user_id is not None:
+            return False
+        previous = event.data.get("old_state")
+        state = event.data.get("new_state")
+        if previous is None or state is None or previous.state != "off" or state.state != "off":
+            return False
+        before = dict(previous.attributes)
+        after = dict(state.attributes)
+        old_target = before.pop("temperature", None)
+        new_target = after.pop("temperature", None)
+        return (
+            type(old_target) in (int, float) and isfinite(old_target)
+            and type(new_target) in (int, float) and isfinite(new_target)
+            and old_target != new_target and is_frost_target(state) and before == after
+        )
 
     def _context(self, parent: Context | None = None) -> Context:
         context = Context(
@@ -263,7 +291,7 @@ class ActionExecutor:
         @callback
         def changed(event: Event) -> None:
             nonlocal interrupted
-            if event.context.id != off_context.id:
+            if event.context.id != off_context.id and not self.is_recovery_off_target_report(event):
                 interrupted = True
 
         @callback
@@ -282,6 +310,7 @@ class ActionExecutor:
             self._hass, action.entity_id, changed
         )
         unsubscribe_service = self._hass.bus.async_listen(EVENT_CALL_SERVICE, service_called)
+        self._recovering = action.entity_id
         try:
             await self._call(Action(action.entity_id, "set_hvac_mode", "off"), off_context)
             await _recovery_delay()
@@ -297,6 +326,7 @@ class ActionExecutor:
             await self._call(restore, self._context())
             return ExecutionResult.COMPLETED
         finally:
+            self._recovering = None
             unsubscribe_changed()
             unsubscribe_reported()
             unsubscribe_service()

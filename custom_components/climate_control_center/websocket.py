@@ -39,6 +39,7 @@ def register_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, stop_control)
     websocket_api.async_register_command(hass, resume_control)
     websocket_api.async_register_command(hass, review_command)
+    websocket_api.async_register_command(hass, release_recovery)
     websocket_api.async_register_command(hass, resolve_target)
     websocket_api.async_register_command(hass, get_agile_status)
     websocket_api.async_register_command(hass, generate_agile_schedule)
@@ -816,6 +817,32 @@ async def resume_control(
         connection.send_error(msg["id"], "handover_rejected", str(err))
         return
     connection.send_result(msg["id"], {"control_status": _control_status(runtime)})
+
+
+@websocket_api.websocket_command({
+    "type": "climate_control_center/control/release_recovery", "confirmed": bool,
+    "entity_id": str, "expected_state": str, "expected_updated": str,
+})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def release_recovery(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """Release a radiator recovery hold after an administrator checks it."""
+    controller = _runtime(hass).controller
+    if controller is None:
+        raise RuntimeError("Climate controller is not initialized")
+    if not msg["confirmed"]:
+        connection.send_error(msg["id"], "confirmation_required", "Confirm the equipment review first")
+        return
+    try:
+        await controller.async_release_recovery_after_review(
+            msg["entity_id"], msg["expected_state"], msg["expected_updated"],
+        )
+    except ValueError as err:
+        connection.send_error(msg["id"], "handoover_rejected", str(err))
+        return
+    connection.send_result(msg["id"], {"control_status": _control_status(_runtime(hass))})
 
 
 @websocket_api.websocket_command({

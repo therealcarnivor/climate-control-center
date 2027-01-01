@@ -26,7 +26,7 @@ from homeassistant.helpers.group import expand_entity_ids
 from homeassistant.util import dt as dt_util
 
 from .configuration import AC_START_SETTINGS, configured_entities, validate_configuration
-from .executor import ActionExecutor, ExecutionResult, service_for_action
+from .executor import ActionExecutor, ExecutionResult, is_frost_target, service_for_action
 from .planner import (
     Action, Plan, away_shutdown_active, build_plan, observed_boost_ends, observed_windows,
 )
@@ -629,7 +629,10 @@ class Controller:
             self._mode_version += 1
             self._queue_mode_save()
         self._capture_radiator_state(event)
-        self.request_evaluation(invalidate=not self._executor.owns_context(event.context))
+        self.request_evaluation(invalidate=not (
+            self._executor.owns_context(event.context)
+            or self._executor.is_recovery_off_target_report(event)
+        ))
         self._observe_outside_state(entity_id, state, event.time_fired, event.context)
 
     @callback
@@ -669,6 +672,11 @@ class Controller:
             state is None or previous is None
             or state.state in ("off", "unknown", "unavailable")
             or previous.state in ("unknown", "unavailable")
+        ):
+            return
+        if (
+            source and previous.state == "off" and event.context.user_id is None
+            and is_frost_target(state)
         ):
             return
         try:
@@ -1678,6 +1686,100 @@ class Controller:
             self._external_commands.clear()
             self.request_evaluation()
             self._start_observed()
+
+    async def async_release_recovery_after_review(
+        self, entity_id: str, expected_state: str, expected_updated: str,
+    ) -> None:
+        """Release one interrupted radiator recovery after an equipment review."""
+        updated = dt_util.parse_datetime(expected_updated)
+        if updated is None or updated.utcoffset() is None:
+            raise ValueError("Refresh the radiator state before reviewing recovery")
+        async with self._lifecycle:
+            async with self._executor.async_exclusive():
+                active = self._enabled
+                if active and entity_id not in self._recovery_holds:
+                    raise ValueError("There is no radiator recovery hold to review")
+                if not active and (
+                    not self._recovery_required or self._owns_handover or self._task is not None
+                ):
+                    raise ValueError("There is no stopped radiator recovery to review")
+                if self._external_call_review:
+                    raise ValueError("Review outside commands before releasing radiator recovery")
+                generation = self._generation
+                if self._runtime.transition_monitor:
+                    await self._runtime.transition_monitor.async_flush()
+                    if self._runtime.transition_monitor.issues:
+                        raise ValueError("Resolve transition tracking issues before releasing recovery")
+                state = self._hass.states.get(entity_id)
+                if (
+                    state is None or state.state in ("unknown", "unavailable")
+                    or state.state != expected_state or state.last_updated != updated
+                ):
+                    raise ValueError("Radiator state changed or is unavailable; refresh the review")
+                last_reported = state.last_reported
+                record = await self._runtime.handover.async_snapshot()
+                if (
+                    not record["active"] or record.get("pending_recovery") != entity_id
+                    or record.get("restoration_pending") or record.get("migration_pending")
+                    or record.get("configuration_pending")
+                ):
+                    raise ValueError("The recorded radiator recovery changed; refresh the review")
+
+                def unchanged() -> bool:
+                    current = self._hass.states.get(entity_id)
+                    return (
+                        self._enabled == active and self._generation == generation
+                        and not self._external_call_review
+                        and (
+                            active and self._legacy_disabled() and entity_id in self._recovery_holds
+                            or not active and self._recovery_required and not self._owns_handover
+                            and self._task is None
+                        )
+                        and current is not None and current.state == expected_state
+                        and current.last_updated == updated and current.last_reported == last_reported
+                    )
+
+                if not unchanged():
+                    raise ValueError("Control changed during review; check the equipment and try again")
+                if not active:
+                    self._stop_auto_recovery()
+
+                async def restore_marker() -> None:
+                    task = asyncio.create_task(self._runtime.handover.async_mark_recovery(entity_id))
+                    try:
+                        await asyncio.shield(task)
+                    except asyncio.CancelledError:
+                        try:
+                            await task
+                        except Exception:
+                            self._halt("Could not preserve interrupted radiator recovery after review")
+                            _LOGGER.exception("Could not preserve radiator recovery review")
+                        raise
+                    except Exception:
+                        self._halt("Could not preserve interrupted radiator recovery after review")
+                        raise
+
+                clear_task = asyncio.create_task(self._runtime.handover.async_clear_recovery(entity_id))
+                try:
+                    await asyncio.shield(clear_task)
+                except asyncio.CancelledError:
+                    try:
+                        await clear_task
+                        await restore_marker()
+                    except Exception:
+                        self._halt("Could not preserve interrupted radiator recovery after cancelled review")
+                        _LOGGER.exception("Could not preserve cancelled radiator recovery review")
+                    raise
+                if not unchanged():
+                    await restore_marker()
+                    raise ValueError("Control changed during review; check the equipment and try again")
+                if active:
+                    self._recovery_holds.remove(entity_id)
+                    self.request_evaluation()
+                elif self.last_error == (
+                    f"Automatic recovery waiting: {entity_id}: interrupted radiator recovery requires review"
+                ):
+                    self.last_error = None
 
     async def async_resume_after_target_review(
         self, *, expected: dict[str, dict[str, Any]] | None = None,
