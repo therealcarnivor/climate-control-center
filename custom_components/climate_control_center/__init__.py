@@ -59,7 +59,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     runtime.transition_monitor = TransitionMonitor(hass, runtime, snapshot)
     runtime.controller = Controller(hass, runtime, recovery_required=handover_record["active"])
     runtime.notifications = NotificationStore(hass)
-    runtime.notifier = ReviewNotifier(hass, runtime.notifications, runtime.controller, runtime.handover)
+    runtime.notifier = ReviewNotifier(hass, runtime.notifications, runtime.controller, runtime.handover, runtime.configuration)
     runtime.notifier.async_start()
     hass.data[DOMAIN] = runtime
     if handover_record["active"] and hass.state in (CoreState.not_running, CoreState.starting):

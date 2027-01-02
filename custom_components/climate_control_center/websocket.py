@@ -39,6 +39,7 @@ def register_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, stop_control)
     websocket_api.async_register_command(hass, resume_control)
     websocket_api.async_register_command(hass, review_command)
+    websocket_api.async_register_command(hass, recovery_snapshot)
     websocket_api.async_register_command(hass, release_recovery)
     websocket_api.async_register_command(hass, resolve_target)
     websocket_api.async_register_command(hass, get_agile_status)
@@ -820,6 +821,38 @@ async def resume_control(
         connection.send_error(msg["id"], "handover_rejected", str(err))
         return
     connection.send_result(msg["id"], {"control_status": _control_status(runtime)})
+
+
+@websocket_api.websocket_command({
+    "type": "climate_control_center/control/recovery_snapshot", "entity_id": str,
+})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def recovery_snapshot(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """Return a precise radiator state for an interrupted recovery review."""
+    runtime = _runtime(hass)
+    controller = runtime.controller
+    if controller is None:
+        raise RuntimeError("Climate controller is not initialized")
+    entity_id = msg["entity_id"]
+    record = await runtime.handover.async_snapshot()
+    if not record["active"] or record.get("pending_recovery") != entity_id or not (
+        controller.enabled and entity_id in controller.recovery_holds
+        or not controller.enabled and controller.recovery_required
+    ):
+        connection.send_error(msg["id"], "handover_rejected", "There is no radiator recovery to review")
+        return
+    state = hass.states.get(entity_id)
+    if state is None or state.state in ("unknown", "unavailable"):
+        connection.send_error(msg["id"], "handover_rejected", "Radiator state is unavailable; refresh the review")
+        return
+    connection.send_result(msg["id"], {
+        "entity_id": entity_id, "state": state.state,
+        "last_updated": state.last_updated.isoformat(),
+        "temperature": state.attributes.get("temperature"),
+    })
 
 
 @websocket_api.websocket_command({

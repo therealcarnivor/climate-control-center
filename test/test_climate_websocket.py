@@ -100,13 +100,13 @@ class ConfigurationApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.connection.send_result.call_args.args[1]["notifications"]["categories"], ["outside_review"])
         await self.command(
             "climate_control_center/notifications/save", revision=0,
-            targets=["notify.phone"], categories=["radiator_recovery"],
+            targets=["notify.phone"], categories=["radiator_recovery", "ac_unavailable"],
         )
-        self.assertEqual(self.connection.send_result.call_args.args[1]["categories"], ["radiator_recovery"])
+        self.assertEqual(self.connection.send_result.call_args.args[1]["categories"], ["radiator_recovery", "ac_unavailable"])
         await self.command(
             "climate_control_center/notifications/save", revision=1, targets=["notify.phone"],
         )
-        self.assertEqual(self.connection.send_result.call_args.args[1]["categories"], ["radiator_recovery"])
+        self.assertEqual(self.connection.send_result.call_args.args[1]["categories"], ["radiator_recovery", "ac_unavailable"])
         await self.command(
             "climate_control_center/notifications/save", revision=2,
             targets=["notify.phone"], categories=["unknown"],
@@ -117,6 +117,34 @@ class ConfigurationApiTests(unittest.IsolatedAsyncioTestCase):
             targets=["notify.phone"], categories=[],
         )
         self.assertEqual(self.connection.send_error.call_args.args[1], "conflict")
+
+    async def test_ac_unavailable_notification_uses_saved_configuration(self):
+        runtime = self.hass.data["climate_control_center"]
+        await self.command(
+            "climate_control_center/configuration/save", revision=0,
+            configuration={
+                "occupancy": "input_boolean.occupied", "ac_schedule": "schedule.ac",
+                "rooms": [{
+                    "name": "Office", "ac": "climate.office",
+                    "ac_target": "input_number.ac", "sensor": "sensor.office",
+                }],
+            },
+        )
+        self.connection.send_error.assert_not_called()
+        self.assertEqual(self.connection.send_result.call_args.args[1]["revision"], 1)
+        await self.command(
+            "climate_control_center/notifications/save", revision=0,
+            targets=["notify.mobile_app_phone"], categories=["ac_unavailable"],
+        )
+        self.connection.send_error.assert_not_called()
+        calls = []
+        self.hass.services.async_register("notify", "mobile_app_phone", lambda call: calls.append(dict(call.data)))
+        self.hass.states.async_set("climate.office", "unavailable")
+        unavailable_at = self.hass.states.get("climate.office").last_changed
+        await runtime.notifier.async_check(unavailable_at + timedelta(minutes=5, seconds=1))
+        self.assertEqual(len(calls), 1)
+        self.assertIn("climate.office", calls[0]["message"])
+        self.assertFalse(runtime.controller.enabled)
 
     async def test_preview_uses_running_sensor_for_boiler_without_device_calls(self):
         config = {
@@ -461,6 +489,7 @@ class ConfigurationApiTests(unittest.IsolatedAsyncioTestCase):
             "climate_control_center/control/resume",
             "climate_control_center/control/review_command",
             "climate_control_center/control/resolve_target",
+            "climate_control_center/control/recovery_snapshot",
         ):
             handler, _ = self.hass.data["websocket_api"][name]
             with self.subTest(name=name), self.assertRaises(Unauthorized):
@@ -960,12 +989,30 @@ class ConfigurationApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.connection.send_error.call_args.args[1], "handover_rejected")
         self.assertIn("interrupted radiator recovery", self.connection.send_error.call_args.args[2])
         self.assertFalse(runtime.controller.enabled)
+        await self.command("climate_control_center/control/recovery_snapshot", entity_id="climate.room")
+        self.assertIn("unavailable", self.connection.send_error.call_args.args[2])
         self.hass.states.async_set("climate.room", "off", {"temperature": 7})
         state = self.hass.states.get("climate.room")
+        await self.command("climate_control_center/control/recovery_snapshot", entity_id=state.entity_id)
+        review = self.connection.send_result.call_args.args[1]
+        self.assertEqual(review, {
+            "entity_id": state.entity_id, "state": state.state,
+            "last_updated": state.last_updated.isoformat(), "temperature": 7,
+        })
+        self.hass.states.async_set("climate.room", "off", {"temperature": 8})
         await self.command(
             "climate_control_center/control/release_recovery", confirmed=True,
-            entity_id=state.entity_id, expected_state=state.state,
-            expected_updated=state.last_updated.isoformat(),
+            entity_id=state.entity_id, expected_state=review["state"],
+            expected_updated=review["last_updated"],
+        )
+        self.assertIn("state changed", self.connection.send_error.call_args.args[2])
+        self.assertEqual((await runtime.handover.async_snapshot())["pending_recovery"], state.entity_id)
+        await self.command("climate_control_center/control/recovery_snapshot", entity_id=state.entity_id)
+        review = self.connection.send_result.call_args.args[1]
+        await self.command(
+            "climate_control_center/control/release_recovery", confirmed=True,
+            entity_id=state.entity_id, expected_state=review["state"],
+            expected_updated=review["last_updated"],
         )
         self.assertFalse(self.connection.send_result.call_args.args[1]["control_status"]["enabled"])
         self.assertNotIn("pending_recovery", await runtime.handover.async_snapshot())

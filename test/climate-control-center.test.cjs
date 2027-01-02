@@ -1050,9 +1050,9 @@ test("setup status does not repeat the same interrupted recovery alert", async (
 
 test("interrupted radiator recovery can be reviewed and released without stopping control", async () => {
   const card = makeCard(), messages = [];
-  const id = "climate.room", updated = "2027-01-01T15:10:32.000Z";
+  const id = "climate.room", updated = "2027-01-01T15:10:32.000789+00:00";
   let holds = [id];
-  card._hass.states[id] = { state: "off", last_updated: updated, attributes: { temperature: 7 } };
+  card._hass.states[id] = { state: "off", last_updated: "2027-01-01T15:10:32.000Z", attributes: { temperature: 7 } };
   card._hass.callWS = async (message) => {
     messages.push(message);
     if (message.type === "climate_control_center/configuration") return {
@@ -1061,6 +1061,9 @@ test("interrupted radiator recovery can be reviewed and released without stoppin
       handover: { active: true, legacy: [], revision: 1 }, automations: [],
       automation_selection: { revision: 0, automations: [] },
     };
+    if (message.type === "climate_control_center/control/recovery_snapshot") {
+      return { entity_id: id, state: "off", last_updated: updated, temperature: 8 };
+    }
     if (message.type === "climate_control_center/control/release_recovery") {
       holds = [];
       return { control_status: { enabled: true, recovery_holds: [] } };
@@ -1081,12 +1084,33 @@ test("interrupted radiator recovery can be reviewed and released without stoppin
     assert.equal(request.entity_id, id);
     assert.equal(request.expected_state, "off");
     assert.equal(request.expected_updated, updated);
+    assert.match(confirmation, /Reported target: 8/);
     assert.match(confirmation, /may operate it immediately/);
     assert.doesNotMatch(card.shadowRoot.innerHTML, /Review and release radiator/);
     assert.equal(messages.some((message) => message.type.endsWith("/stop")), false);
   } finally {
     context.confirm = previousConfirm;
   }
+});
+
+test("a failed radiator snapshot never releases the hold", async () => {
+  const card = makeCard(), messages = [], id = "climate.room";
+  card._hass.states[id] = { state: "off", last_updated: "2027-01-01T15:10:32.000Z", attributes: {} };
+  card._hass.callWS = async (message) => {
+    messages.push(message.type);
+    if (message.type === "climate_control_center/configuration") return {
+      revision: 1, configuration: { systems: [], rooms: [] },
+      control_status: { enabled: true, recovery_holds: [id] },
+      handover: { active: true, pending_recovery: id },
+    };
+    if (message.type.endsWith("/recovery_snapshot")) throw new Error("Radiator unavailable");
+    throw new Error(`Unexpected ${message.type}`);
+  };
+  await click(card, { action: "setup-open" });
+  await click(card, { action: "setup-tab", tab: "control" });
+  await click(card, { action: "control-release-recovery", id });
+  assert.match(card.shadowRoot.innerHTML, /Radiator unavailable/);
+  assert.equal(messages.some((type) => type.endsWith("/release_recovery")), false);
 });
 
 test("a stopped handover offers radiator review before resuming", async () => {
@@ -1102,6 +1126,9 @@ test("a stopped handover offers radiator review before resuming", async () => {
       handover: { active: true, legacy: [], revision: 1, ...(pending ? { pending_recovery: id } : {}) },
       automations: [], automation_selection: { revision: 0, automations: [] },
     };
+    if (message.type === "climate_control_center/control/recovery_snapshot") {
+      return { entity_id: id, state: "off", last_updated: "2027-01-01T15:10:32.123456+00:00", temperature: 7 };
+    }
     if (message.type === "climate_control_center/control/release_recovery") {
       pending = false;
       return { control_status: { enabled: false, recovery_required: true, recovery_holds: [] } };
@@ -1888,10 +1915,15 @@ test("notification category selections save immediately and failures leave saved
   card._render();
   assert.match(card.shadowRoot.innerHTML, /data-notification-category="outside_review" checked/);
   assert.match(card.shadowRoot.innerHTML, /data-notification-category="radiator_recovery"\s+>/);
+  assert.match(card.shadowRoot.innerHTML, /data-notification-category="ac_unavailable"\s+>/);
   card._change({ target: { dataset: { notificationCategory: "radiator_recovery" }, checked: true } });
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.deepEqual(saves[0].categories, ["outside_review", "radiator_recovery"]);
   assert.match(card.shadowRoot.innerHTML, /data-notification-category="radiator_recovery" checked/);
+  card._change({ target: { dataset: { notificationCategory: "ac_unavailable" }, checked: true } });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(saves[1].categories, ["outside_review", "radiator_recovery", "ac_unavailable"]);
+  assert.match(card.shadowRoot.innerHTML, /data-notification-category="ac_unavailable" checked/);
   fail = true;
   card._change({ target: { dataset: { notificationCategory: "outside_review" }, checked: false } });
   await new Promise((resolve) => setTimeout(resolve, 0));

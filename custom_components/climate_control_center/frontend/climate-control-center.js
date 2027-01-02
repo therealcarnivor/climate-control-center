@@ -1777,9 +1777,9 @@ class ClimateControlCenter extends HTMLElement {
       const options = saved.available.filter(({ id }) => !saved.targets.includes(id))
         .map(({ id, name }) => `<option value="${ccEscape(id)}">${ccEscape(name)} (${ccEscape(id)})</option>`).join("");
       const categories = Array.isArray(saved.categories)
-        ? `<p>Choose which reviews can send notifications:</p>${[["outside_review", "Outside commands and target or mode reviews"], ["radiator_recovery", "Interrupted radiator recovery"]].map(([id, label]) => `<label class="setup-notify-category"><input type="checkbox" data-notification-category="${id}" ${saved.categories.includes(id) ? "checked" : ""} ${this._busy ? "disabled" : ""}> ${label}</label>`).join("")}`
+        ? `<p>Choose which events can send notifications:</p>${[["outside_review", "Outside commands and target or mode reviews"], ["radiator_recovery", "Interrupted radiator recovery"], ["ac_unavailable", "AC unavailable for over 5 minutes"]].map(([id, label]) => `<label class="setup-notify-category"><input type="checkbox" data-notification-category="${id}" ${saved.categories.includes(id) ? "checked" : ""} ${this._busy ? "disabled" : ""}> ${label}</label>`).join("")}`
         : "<p>Restart Home Assistant after updating the integration to choose notification categories.</p>";
-      body = `<p>These devices are alerted when a selected review has been waiting for about a minute. Changes save straight away.</p>${categories}${chosen || "<p>No notification devices added yet.</p>"}${options
+      body = `<p>Selected reviews alert after about a minute. AC availability alerts after more than 5 minutes. Changes save straight away.</p>${categories}${chosen || "<p>No notification devices added yet.</p>"}${options
         ? `<div class="setup-notify-add"><select aria-label="Notification device" data-notification-device>${options}</select><button class="setup-secondary" data-action="notification-add" ${this._busy ? "disabled" : ""}>Add device</button></div>`
         : "<p>No other notification devices are available.</p>"}`;
     }
@@ -2358,9 +2358,20 @@ class ClimateControlCenter extends HTMLElement {
         if (!confirm("Resume equipment control? Confirm you have checked the equipment and original automations, and that all outside commands have finished. The controller may act immediately.")) return;
         await this._controlRequest("resume");
       } else if (action === "control-release-recovery") {
-        const state = this._hass.states[id];
-        if (!state?.last_updated || ["unknown", "unavailable"].includes(state.state)) throw new Error("Radiator state is unavailable. Refresh before reviewing recovery.");
-        if (!confirm(`Release the interrupted recovery hold for ${id}?\n\nReported mode: ${state.state}\nReported target: ${state.attributes?.temperature ?? "unavailable"}\n\nConfirm you have checked the radiator and that outside commands have finished. The controller may operate it immediately.`)) return;
+        const setup = this._setup;
+        setup.error = "";
+        this._busy = true;
+        this._render();
+        let state;
+        try {
+          state = await this._hass.callWS({ type: "climate_control_center/control/recovery_snapshot", entity_id: id });
+        } finally {
+          this._busy = false;
+          this._render();
+        }
+        if (state?.entity_id !== id || !state.last_updated || typeof state.state !== "string"
+          || ["unknown", "unavailable"].includes(state.state)) throw new Error("Radiator state is unavailable. Refresh before reviewing recovery.");
+        if (!confirm(`Release the interrupted recovery hold for ${id}?\n\nReported mode: ${state.state}\nReported target: ${state.temperature ?? "unavailable"}\n\nConfirm you have checked the radiator and that outside commands have finished. The controller may operate it immediately.`)) return;
         await this._controlRequest("release_recovery", {
           entity_id: id, expected_state: state.state, expected_updated: state.last_updated,
         });

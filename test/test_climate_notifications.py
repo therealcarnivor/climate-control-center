@@ -13,7 +13,7 @@ from custom_components.climate_control_center.notifications import (
     ReviewNotifier,
     available_targets,
 )
-from custom_components.climate_control_center.storage import ConfigurationConflict, HandoverStore
+from custom_components.climate_control_center.storage import ConfigurationConflict, ConfigurationStore, HandoverStore
 
 
 class ReviewNotificationTests(unittest.IsolatedAsyncioTestCase):
@@ -40,7 +40,9 @@ class ReviewNotificationTests(unittest.IsolatedAsyncioTestCase):
         self.controller.starting = False
         self.handover = Mock(spec=HandoverStore)
         self.handover.async_snapshot = AsyncMock(return_value={"active": False})
-        self.notifier = ReviewNotifier(self.hass, self.store, self.controller, self.handover)
+        self.configuration = Mock(spec=ConfigurationStore)
+        self.configuration.async_load = AsyncMock(return_value={"configuration": {"rooms": []}})
+        self.notifier = ReviewNotifier(self.hass, self.store, self.controller, self.handover, self.configuration)
 
     async def asyncTearDown(self):
         await self.hass.async_stop()
@@ -155,6 +157,52 @@ class ReviewNotificationTests(unittest.IsolatedAsyncioTestCase):
         await self.notifier.async_check()
         self.assertEqual(len(self.calls), 1)
         self.assertIn("climate.room", self.calls[0][1]["message"])
+
+    async def test_ac_unavailable_alert_requires_more_than_five_minutes_and_rearms(self):
+        await self.store.async_save(["notify.mobile_app_phone"], 0, ["ac_unavailable"])
+        self.configuration.async_load.return_value = {"configuration": {"rooms": [
+            {"ac": "climate.ac"}, {"ac": "climate.ac"}, {"ac": "climate.missing"},
+        ]}}
+        self.controller.enabled = False
+        self.hass.states.async_set("climate.ac", "unavailable")
+        start = self.hass.states.get("climate.ac").last_changed
+        await self.notifier.async_check(start + timedelta(minutes=5))
+        self.assertEqual(self.calls, [])
+        await self.notifier.async_check(start + timedelta(minutes=5, microseconds=1))
+        self.assertEqual(len(self.calls), 1)
+        self.assertIn("climate.ac", self.calls[0][1]["message"])
+        await self.notifier.async_check(start + timedelta(minutes=6))
+        self.assertEqual(len(self.calls), 1)
+        self.hass.states.async_set("climate.ac", "off")
+        await self.notifier.async_check()
+        self.hass.states.async_set("climate.ac", "unavailable")
+        start = self.hass.states.get("climate.ac").last_changed
+        await self.notifier.async_check(start + timedelta(minutes=5, seconds=1))
+        self.assertEqual(len(self.calls), 2)
+
+    async def test_ac_category_disabled_and_unknown_states_are_not_alerted(self):
+        await self.store.async_save(["notify.mobile_app_phone"], 0, ["outside_review"])
+        self.configuration.async_load.return_value = {"configuration": {"rooms": [{"ac": "climate.ac"}]}}
+        self.hass.states.async_set("climate.ac", "unavailable")
+        await self.notifier.async_check(self.hass.states.get("climate.ac").last_changed + timedelta(minutes=6))
+        self.assertEqual(self.calls, [])
+        await self.store.async_save(["notify.mobile_app_phone"], 1, ["ac_unavailable"])
+        self.hass.states.async_set("climate.ac", "unknown")
+        await self.notifier.async_check(self.hass.states.get("climate.ac").last_changed + timedelta(minutes=6))
+        self.assertEqual(self.calls, [])
+
+    async def test_invalid_configuration_does_not_repeat_an_existing_ac_alert(self):
+        await self.store.async_save(["notify.mobile_app_phone"], 0, ["ac_unavailable"])
+        self.configuration.async_load.return_value = {"configuration": {"rooms": [{"ac": "climate.ac"}]}}
+        self.hass.states.async_set("climate.ac", "unavailable")
+        now = self.hass.states.get("climate.ac").last_changed + timedelta(minutes=6)
+        await self.notifier.async_check(now)
+        self.configuration.async_load.side_effect = ValueError("Invalid configuration")
+        with self.assertLogs("custom_components.climate_control_center.notifications", level="ERROR"):
+            await self.notifier.async_check(now)
+        self.configuration.async_load.side_effect = None
+        await self.notifier.async_check(now)
+        self.assertEqual(len(self.calls), 1)
 
 
 if __name__ == "__main__":

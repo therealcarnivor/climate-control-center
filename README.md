@@ -438,9 +438,10 @@ unconfirmed targets remain held.
 
 For an interrupted radiator recovery while control is active, open
 **Setup → Control**, check the radiator and any outside commands, then choose
-**Review and release radiator**. The card shows the reported mode and target;
-confirm only after checking the equipment. This releases only that radiator's
-hold; control remains active and may operate it immediately. If the state has
+**Review and release radiator**. The confirmation shows a freshly fetched
+reported mode and target; confirm only after checking the equipment. This
+releases only that radiator's hold; control remains active and may operate it
+immediately. If the state has
 changed or is unavailable, refresh and review it again. A stopped handover can
 use the same review after a reload; then choose **Resume after review** to
 resume the handover.
@@ -448,12 +449,17 @@ resume the handover.
 To be alerted on a phone or tablet, open **Setup → Control → Notifications**,
 choose a Home Assistant notification device and press **Add device**. **Remove**
 takes it off the list; changes save straight away. Tick the categories to notify
-for: outside-command reviews and interrupted radiator recovery. Outside-command
-reviews remain enabled by default; radiator recovery notifications must be
-enabled explicitly. Each selected review is alerted after it has persisted for
-about a minute, and not again until it clears and recurs. After a restart,
-nothing is sent for about 90 seconds while entities load. Interrupted recovery
-alerts also cover a recorded hold awaiting review after a restart.
+for: outside-command reviews, interrupted radiator recovery, and AC unavailability.
+Outside-command reviews remain enabled by default; radiator and AC notifications
+must be enabled explicitly. Each selected review is alerted after it has
+persisted for about a minute, and not again until it clears and recurs. After a
+restart, checks wait 60 seconds while entities load; review alerts require a
+second check about 30 seconds later. Interrupted recovery alerts also cover a
+recorded hold awaiting review after a restart.
+Configured AC units are monitored even when control is stopped. An AC
+availability alert is sent once per unavailable period after more than five
+minutes; `unknown` and missing entities are not treated as unavailable. This
+alert does not restart or otherwise operate the AC.
 
 Choose **Stop control and restore automations** to stop live control and restore
 the confirmed pre-handover states. Stopping waits for in-flight actions.

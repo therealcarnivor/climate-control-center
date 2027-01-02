@@ -1,4 +1,4 @@
-"""Alert the chosen notification devices when a review is waiting."""
+"""Alert the chosen notification devices about selected climate events."""
 
 import asyncio
 from datetime import datetime, timedelta
@@ -9,12 +9,13 @@ from homeassistant.core import CoreState, HomeAssistant, callback, valid_entity_
 from homeassistant.helpers.event import async_call_later, async_track_time_interval
 from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.storage import Store
+from homeassistant.util import dt as dt_util
 
 from .storage import ConfigurationConflict
 
 if TYPE_CHECKING:
     from .controller import Controller
-    from .storage import HandoverStore
+    from .storage import ConfigurationStore, HandoverStore
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -26,7 +27,9 @@ TITLE = "Climate Control Center"
 MESSAGE = "An outside command is waiting for review. Open the climate dashboard and press Review."
 OUTSIDE_REVIEW = "outside_review"
 RADIATOR_RECOVERY = "radiator_recovery"
-NOTIFICATION_CATEGORIES = frozenset((OUTSIDE_REVIEW, RADIATOR_RECOVERY))
+AC_UNAVAILABLE = "ac_unavailable"
+AC_UNAVAILABLE_DELAY = timedelta(minutes=5)
+NOTIFICATION_CATEGORIES = frozenset((OUTSIDE_REVIEW, RADIATOR_RECOVERY, AC_UNAVAILABLE))
 
 
 def review_required(controller: "Controller | None") -> bool:
@@ -118,17 +121,18 @@ class NotificationStore:
 
 
 class ReviewNotifier:
-    """Send one alert each time a review becomes outstanding."""
+    """Send alerts for selected outstanding reviews and AC availability."""
 
     def __init__(
         self, hass: HomeAssistant, store: NotificationStore, controller: "Controller",
-        handover: "HandoverStore",
+        handover: "HandoverStore", configuration: "ConfigurationStore",
     ) -> None:
         self._hass = hass
         self._store = store
         self._controller = controller
         self._handover = handover
-        self._checks: dict[tuple[str, str], int] = {}
+        self._configuration = configuration
+        self._checks: dict[tuple[str, ...], int] = {}
         self._cancel_started = None
         self._unsubscribe = None
 
@@ -155,7 +159,7 @@ class ReviewNotifier:
             self._unsubscribe = None
 
     async def async_check(self, _now: datetime | None = None) -> None:
-        """Alert once a review has persisted; stay quiet until it clears."""
+        """Alert once per outstanding review or prolonged AC unavailability."""
         try:
             settings = await self._store.async_load()
         except ValueError:
@@ -164,7 +168,7 @@ class ReviewNotifier:
         if not settings["targets"]:
             self._checks.clear()
             return
-        reviews: dict[tuple[str, str], str] = {}
+        reviews: dict[tuple[str, ...], str] = {}
         if OUTSIDE_REVIEW in settings["categories"] and review_required(self._controller):
             reviews[(OUTSIDE_REVIEW, "")] = MESSAGE
         if RADIATOR_RECOVERY in settings["categories"]:
@@ -178,8 +182,31 @@ class ReviewNotifier:
                     f"{entity_id}: radiator recovery was interrupted. "
                     "Check the equipment in Setup > Control before releasing the hold."
                 )
-        self._checks = {key: min(self._checks.get(key, 0) + 1, 3) for key in reviews}
-        messages = [message for key, message in reviews.items() if self._checks[key] == 2]
+        ac_configuration_failed = False
+        if AC_UNAVAILABLE in settings["categories"]:
+            try:
+                configuration = (await self._configuration.async_load())["configuration"]
+            except ValueError:
+                _LOGGER.exception("Could not read the configuration for AC availability alerts")
+                ac_configuration_failed = True
+            else:
+                now = _now or dt_util.utcnow()
+                ac_ids = {room["ac"] for room in configuration["rooms"] if room.get("ac")}
+                for entity_id in sorted(ac_ids):
+                    state = self._hass.states.get(entity_id)
+                    if state is not None and state.state == "unavailable" and now - state.last_changed > AC_UNAVAILABLE_DELAY:
+                        reviews[(AC_UNAVAILABLE, entity_id, state.last_changed.isoformat())] = (
+                            f"{entity_id}: AC has been unavailable for over 5 minutes. "
+                            "Check the unit and its Home Assistant integration."
+                        )
+        checks = {key: min(self._checks.get(key, 0) + 1, 3) for key in reviews}
+        if ac_configuration_failed:
+            checks.update({key: value for key, value in self._checks.items() if key[0] == AC_UNAVAILABLE})
+        self._checks = checks
+        messages = [
+            message for key, message in reviews.items()
+            if self._checks[key] == (1 if key[0] == AC_UNAVAILABLE else 2)
+        ]
         for message in messages:
             for target in settings["targets"]:
                 await self._async_send(target, message)
