@@ -1027,6 +1027,27 @@ test("in-card review confirms the displayed outside-command snapshot first", asy
   assert.doesNotMatch(card.shadowRoot.innerHTML, /data-kind="retry" disabled/);
 });
 
+test("setup status does not repeat the same interrupted recovery alert", async () => {
+  const card = makeCard();
+  const recovery = "climate.room: recovery was interrupted; review before resuming";
+  card._hass.callWS = async () => ({
+    revision: 1,
+    configuration: { systems: [], rooms: [] },
+    handover: { active: true, legacy: [] },
+    control_status: {
+      enabled: true,
+      recovery_required: false,
+      recovery_holds: ["climate.room"],
+      last_error: recovery,
+      issues: [recovery],
+    },
+  });
+
+  await click(card, { action: "setup-open" });
+  const occurrences = card.shadowRoot.innerHTML.match(new RegExp(recovery.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "g")) || [];
+  assert.equal(occurrences.length, 1);
+});
+
 test("interrupted radiator recovery can be reviewed and released without stopping control", async () => {
   const card = makeCard(), messages = [];
   const id = "climate.room", updated = "2027-01-01T15:10:32.000Z";

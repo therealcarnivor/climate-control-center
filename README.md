@@ -36,7 +36,8 @@ of truth.
   shortcuts, and configured radiator/AC status. Tile colours and LEDs summarize
   activity and control state, including manual modes, boosts, and schedule pauses.
   The house scene follows Home Assistant's time zone from dawn through night and
-  reflects conditions from the configured weather fallback entity.
+  reflects conditions from the configured weather fallback entity. AC
+  preheating and defrosting are displayed as heating activity.
 - **Area cards:** Open a room to see temperature, radiator and AC state, targets,
   boosts, and entity more-info views. Area pictures come from matching
   Home Assistant areas or an optional `area_id`.
@@ -46,10 +47,15 @@ of truth.
 - **Targets and boosts:** Adjust configured target helpers and start or cancel
   existing boost timers using each timer's configured default duration.
 - **Schedules:** View both schedules in weekly and 12-hour layouts, and edit
-  UI-created schedules with permission. YAML schedules must be edited in YAML.
+  UI-created schedules with permission. Weekly days are separated and Agile
+  fallback periods are labelled **Non Agile**. YAML schedules must be edited in
+  YAML.
 - **Octopus Agile mode:** Optionally run AC from a schedule generated from
-  Agile electricity rates, a price cap, and must-have / must-not-have times. See
-  [Agile tab](#agile-tab-octopus-agile-mode).
+  Agile electricity rates, a price cap, and must-have / must-not-have times.
+  Compare the generated schedule with the normal AC schedule before enabling
+  it. See [Agile tab](#agile-tab-octopus-agile-mode).
+- **Review alerts:** Find outstanding outside commands from the dashboard
+  header and optionally receive Home Assistant mobile notifications.
 - **Recorder history:** Review 12 hours of room temperatures, target helpers,
   radiator/AC/boiler activity, and comfort comparison. Missing Recorder data is
   shown rather than inferred.
@@ -83,7 +89,8 @@ The following previews use sample data:
   automation states on rollback.
 - **Startup and reload recovery:** Check saved configuration and active
   handovers after restart or reload, with manual review when recovery is
-  uncertain or interrupted.
+  uncertain or interrupted. Review and release an individual interrupted
+  radiator recovery without stopping active control.
 - **AC settings:** Apply supported fan, swing, and horizontal-swing choices
   automatically when an AC starts, and ingest explicitly targeted outside
   setting changes.
@@ -322,13 +329,17 @@ An area with both devices needs both sets of fields.
 
 A configured radiator running-state sensor that is unavailable or unknown is
 warned about and assumed idle for boiler demand. Stuck-TRV recovery is
-unavailable for that reading.
+unavailable for that reading. When an allowed radiator has been in heat mode
+and reported idle for at least ten minutes, with its temperature at least 2 °C
+below target, recovery briefly switches it off and rechecks the control plan
+before restoring heat after three seconds.
 
-Some radiators report a 7 °C frost-protection target when switched off. An
-unattributed report of that target while switching on is not saved as the room
-target. During stuck-TRV recovery, a target-only change to 7 °C while the
-radiator remains off does not interrupt recovery; explicit user actions and
-other state changes still require the usual checks.
+Some radiators report a 7 °C frost-protection target when switched off. Reports
+while off are not saved as the room target; an unattributed 7 °C report as the
+radiator switches on is also ignored. During stuck-TRV recovery, an unattributed
+target-only change to 7 °C while the radiator remains off does not interrupt
+recovery. Explicit user actions, other state changes and changed control
+conditions still require the usual checks.
 
 
 ### Agile tab (Octopus Agile mode)
@@ -366,7 +377,8 @@ to the normal AC schedule. It is for display only and does not control the AC.
 - The schedule covers today and, once published, tomorrow. It regenerates when
   the rates change and at midnight.
 - Where rates are missing or invalid, or belong to a different tariff, the normal
-  AC schedule applies. Must-have and must-not-have times still apply.
+  AC schedule applies; these periods are labelled **Non Agile**. Must-have and
+  must-not-have times still apply.
 - While Agile mode is on, the normal AC schedule is greyed out on the
   **Schedules** tab and cannot be edited on the card. The Agile schedule is
   read-only.
@@ -416,18 +428,29 @@ alert beside **Home** in the card header. Press it to go straight to the review
 section. The alert is hidden when there is nothing to review and can take up to
 30 seconds to appear.
 
+The review shows outside commands and requested versus reported modes and
+targets. Check that commands have finished, then confirm the review. For a
+target that has not been confirmed, choose **Retry requested target** or
+**Use reported target** and confirm the choice. Retrying sends a command;
+using the reported target may update the helper. Refresh the review if values
+change. Outside commands and modes must be reviewed before resolving targets;
+unconfirmed targets remain held.
+
 For an interrupted radiator recovery while control is active, open
 **Setup → Control**, check the radiator and any outside commands, then choose
-**Review and release radiator**. This releases only that radiator's hold;
-control remains active and may operate it immediately. A stopped handover
-can use the same review after a reload; then choose **Resume after review**
-to resume the handover.
+**Review and release radiator**. The card shows the reported mode and target;
+confirm only after checking the equipment. This releases only that radiator's
+hold; control remains active and may operate it immediately. If the state has
+changed or is unavailable, refresh and review it again. A stopped handover can
+use the same review after a reload; then choose **Resume after review** to
+resume the handover.
 
 To be alerted on a phone or tablet, open **Setup → Control → Notifications**,
 choose a Home Assistant notification device and press **Add device**. **Remove**
 takes it off the list; changes save straight away. One alert is sent when a new
-review has been waiting for about a minute, and no more until it is cleared.
-After a restart, nothing is sent for about 90 seconds while entities load.
+outside-command review has been waiting for about a minute, and no more until it
+is cleared. After a restart, nothing is sent for about 90 seconds while entities
+load. Radiator recovery holds do not by themselves trigger this alert.
 
 Choose **Stop control and restore automations** to stop live control and restore
 the confirmed pre-handover states. Stopping waits for in-flight actions.

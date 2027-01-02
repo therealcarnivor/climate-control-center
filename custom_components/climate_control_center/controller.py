@@ -1775,6 +1775,9 @@ class Controller:
                     raise ValueError("Control changed during review; check the equipment and try again")
                 if active:
                     self._recovery_holds.remove(entity_id)
+                    held_error = f"{entity_id}: recovery was interrupted; review before resuming"
+                    if self.last_error == held_error:
+                        self.last_error = None
                     self.request_evaluation()
                 elif self.last_error == (
                     f"Automatic recovery waiting: {entity_id}: interrupted radiator recovery requires review"
