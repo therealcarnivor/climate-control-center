@@ -95,6 +95,29 @@ class ConfigurationApiTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(result["limitations"])
 
+    async def test_notification_categories_save_and_reject_stale_or_invalid_changes(self):
+        await self.command("climate_control_center/configuration")
+        self.assertEqual(self.connection.send_result.call_args.args[1]["notifications"]["categories"], ["outside_review"])
+        await self.command(
+            "climate_control_center/notifications/save", revision=0,
+            targets=["notify.phone"], categories=["radiator_recovery"],
+        )
+        self.assertEqual(self.connection.send_result.call_args.args[1]["categories"], ["radiator_recovery"])
+        await self.command(
+            "climate_control_center/notifications/save", revision=1, targets=["notify.phone"],
+        )
+        self.assertEqual(self.connection.send_result.call_args.args[1]["categories"], ["radiator_recovery"])
+        await self.command(
+            "climate_control_center/notifications/save", revision=2,
+            targets=["notify.phone"], categories=["unknown"],
+        )
+        self.assertEqual(self.connection.send_error.call_args.args[1], "invalid_selection")
+        await self.command(
+            "climate_control_center/notifications/save", revision=0,
+            targets=["notify.phone"], categories=[],
+        )
+        self.assertEqual(self.connection.send_error.call_args.args[1], "conflict")
+
     async def test_preview_uses_running_sensor_for_boiler_without_device_calls(self):
         config = {
             "occupancy": "input_boolean.occupied", "heating_schedule": "schedule.heat",

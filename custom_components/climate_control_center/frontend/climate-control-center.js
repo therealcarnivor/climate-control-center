@@ -1776,14 +1776,17 @@ class ClimateControlCenter extends HTMLElement {
       const chosen = saved.targets.map((id) => `<div class="setup-notify-item"><span><strong>${ccEscape(names[id] || id)}</strong><small>${ccEscape(id)}${names[id] ? "" : " · Unavailable"}</small></span><button class="setup-remove" data-action="notification-remove" data-id="${ccEscape(id)}" aria-label="Remove ${ccEscape(names[id] || id)}" ${this._busy ? "disabled" : ""}>Remove</button></div>`).join("");
       const options = saved.available.filter(({ id }) => !saved.targets.includes(id))
         .map(({ id, name }) => `<option value="${ccEscape(id)}">${ccEscape(name)} (${ccEscape(id)})</option>`).join("");
-      body = `<p>These devices are alerted when a new review has been waiting for about a minute. Changes save straight away.</p>${chosen || "<p>No notification devices added yet.</p>"}${options
+      const categories = Array.isArray(saved.categories)
+        ? `<p>Choose which reviews can send notifications:</p>${[["outside_review", "Outside commands and target or mode reviews"], ["radiator_recovery", "Interrupted radiator recovery"]].map(([id, label]) => `<label class="setup-notify-category"><input type="checkbox" data-notification-category="${id}" ${saved.categories.includes(id) ? "checked" : ""} ${this._busy ? "disabled" : ""}> ${label}</label>`).join("")}`
+        : "<p>Restart Home Assistant after updating the integration to choose notification categories.</p>";
+      body = `<p>These devices are alerted when a selected review has been waiting for about a minute. Changes save straight away.</p>${categories}${chosen || "<p>No notification devices added yet.</p>"}${options
         ? `<div class="setup-notify-add"><select aria-label="Notification device" data-notification-device>${options}</select><button class="setup-secondary" data-action="notification-add" ${this._busy ? "disabled" : ""}>Add device</button></div>`
         : "<p>No other notification devices are available.</p>"}`;
     }
     return `<div class="setup-card"><h3 class="setup-pauses-heading"><button class="setup-pauses-toggle" data-action="setup-toggle-notifications" aria-expanded="${setup.notificationsExpanded}" aria-controls="setup-notifications">Notifications${saved?.targets.length ? ` (${saved.targets.length})` : ""}<span aria-hidden="true">${setup.notificationsExpanded ? "▴" : "▾"}</span></button></h3><div id="setup-notifications" class="setup-notify" ${setup.notificationsExpanded ? "" : "hidden"}>${body}</div></div>`;
   }
 
-  async _saveNotifications(targets) {
+  async _saveNotifications(targets, categories = this._setup.notifications.categories) {
     const setup = this._setup;
     this._busy = true;
     setup.error = "";
@@ -1793,12 +1796,15 @@ class ClimateControlCenter extends HTMLElement {
       const result = await this._hass.callWS({
         type: "climate_control_center/notifications/save",
         revision: setup.notifications.revision, targets,
+        ...(Array.isArray(categories) ? { categories } : {}),
       });
-      if (!result || result.revision !== setup.notifications.revision + 1 || !Array.isArray(result.targets)) {
-        throw new Error("The integration did not confirm the notification devices. Reopen setup.");
+      if (!result || result.revision !== setup.notifications.revision + 1 || !Array.isArray(result.targets)
+        || (Array.isArray(categories) && (!Array.isArray(result.categories)
+          || result.categories.length !== categories.length || categories.some((category) => !result.categories.includes(category))))) {
+        throw new Error("The integration did not confirm the notification settings. Reopen setup.");
       }
       setup.notifications = { ...setup.notifications, ...result };
-      setup.message = "Notification devices saved.";
+      setup.message = "Notification settings saved.";
     } finally {
       this._busy = false;
       this._render();
@@ -2478,6 +2484,19 @@ class ClimateControlCenter extends HTMLElement {
       this._render();
       return;
     }
+    if (input.dataset.notificationCategory !== undefined && this._setup?.notifications && !this._busy) {
+      const setup = this._setup;
+      const id = input.dataset.notificationCategory;
+      const categories = setup.notifications.categories.filter((value) => value !== id);
+      if (input.checked) categories.push(id);
+      void this._saveNotifications(setup.notifications.targets, categories).catch((error) => {
+        if (this._setup === setup) {
+          setup.error = error?.message || String(error);
+          this._render();
+        }
+      });
+      return;
+    }
     if (input.dataset.controlAutomation !== undefined && this._setup) {
       const id = input.dataset.controlAutomation;
       this._setup.selectedAutomations = this._setup.selectedAutomations.filter((value) => value !== id);
@@ -2654,7 +2673,8 @@ ClimateControlCenter.styles = `
   @media (orientation:landscape){@container (min-width:761px) and (max-width:1000px){.home-scene{grid-template-rows:repeat(2,minmax(188px,1fr))}.home-stat{height:188px}}}
   @container (max-width:500px){.home-scene{grid-template-rows:auto repeat(2,176px)}.home-stat{height:176px}}
   ha-card{position:relative}.setup-open{background:var(--h-surface-2,#f4eee8)}.setup-overlay{position:absolute;inset:0;z-index:10;display:flex;flex-direction:column;gap:12px;padding:clamp(18px,2.4vw,36px);background:var(--h-surface,var(--ha-card-background,#fffcf7));overflow:hidden}.setup-heading,.setup-section-head,.setup-footer{display:flex;justify-content:space-between;align-items:center;gap:16px}.setup-heading h2{margin-top:5px}.setup-close{width:48px;height:48px;border:1px solid var(--h-border,#e9e1d8);border-radius:14px;background:var(--h-surface-2,#f4eee8);font-size:26px}.setup-warning,.setup-alert,.setup-message{border-radius:12px;padding:12px 15px;font-size:13px;line-height:1.4}.setup-warning{background:#d4774f20;color:var(--h-text,#2f2a25)}.setup-alert{background:#a8323220;color:var(--error-color,#a83232)}.setup-message{background:#6f927320;color:var(--h-text,#2f2a25)}.setup-tabs{display:flex;gap:6px;overflow:auto;flex:none}.setup-tabs button,.setup-area-list button,.setup-secondary,.setup-remove{min-height:44px;border:1px solid var(--h-border,#e9e1d8);border-radius:12px;padding:10px 14px;background:var(--h-surface,#fff);font-weight:750;white-space:nowrap}.setup-tabs .selected,.setup-area-list .selected{background:var(--h-accent-soft,#f9e9df);color:var(--h-accent,#b65d36);border-color:transparent}.setup-body{flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:12px}.setup-card{background:var(--h-surface-2,#f4eee8);border-radius:18px;padding:18px;min-width:0}.setup-card h3,.setup-section-head h3{font-size:17px}.setup-section-head p{margin-top:5px}.setup-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-top:16px}.setup-field{display:flex;flex-direction:column;gap:6px;min-width:0;font-size:12px;font-weight:750}.setup-field input,.setup-field select{width:100%;min-width:0;min-height:46px;border:1px solid var(--h-border,#e9e1d8);border-radius:11px;padding:10px;background:var(--h-surface,#fff);color:inherit}.setup-areas{display:grid;grid-template-columns:minmax(150px,.45fr) minmax(0,1.55fr);gap:12px;min-height:0}.setup-area-list{display:flex;flex-direction:column;gap:6px;min-width:0}.setup-area-list button{text-align:left;overflow:hidden;text-overflow:ellipsis}.setup-remove{color:var(--error-color,#a83232)}.setup-preview{margin-top:16px;font-size:13px;line-height:1.6;overflow-wrap:anywhere}.setup-preview h3{margin:14px 0 6px}.setup-preview>div{border-bottom:1px solid var(--h-border,#e9e1d8);padding:7px 0}.setup-footer{flex:none;padding-top:8px;color:var(--h-muted,#8c8278);font-size:12px;font-weight:700}.setup-footer .primary{min-height:46px}.setup-notify{margin-top:8px;font-size:13px}.setup-notify[hidden]{display:none}.setup-notify>p{margin:8px 0}.setup-notify-item,.setup-notify-add{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:10px}.setup-notify-item span{min-width:0;overflow-wrap:anywhere}.setup-notify-item small{display:block}.setup-notify-add select{flex:1;min-width:0;min-height:46px;border:1px solid var(--h-border,#e9e1d8);border-radius:11px;padding:10px;background:var(--h-surface,#fff);color:inherit}
-  .setup-picker{min-width:0;border:1px solid var(--h-border,#e9e1d8);border-radius:11px;background:var(--h-surface,#fff)}.setup-picker summary{min-height:46px;padding:13px 28px 10px 10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer;position:relative;list-style:none}.setup-picker summary::-webkit-details-marker{display:none}.setup-picker summary:after{content:"▾";position:absolute;right:10px}.setup-picker-body{display:flex;flex-direction:column;gap:6px;padding:0 8px 8px}.setup-picker-body select{height:184px;padding:3px}.setup-picker-body option{padding:7px}.setup-picker-hint{color:var(--h-muted,#8c8278);font-weight:500}.preview-toolbar{display:flex;align-items:center;flex-wrap:wrap;gap:12px;margin-top:14px;font-size:12px}.preview-inputs{display:flex;flex-wrap:wrap;gap:8px 18px}.preview-inputs span{overflow-wrap:anywhere}.setup-preview>.preview-device{margin-top:12px;padding:12px 14px;border:0;border-radius:12px}.preview-device>.preview-inputs{margin-top:4px}.action-history{max-height:520px;overflow-y:auto;border:1px solid var(--h-border,#e9e1d8);border-radius:12px;padding:4px 12px}.action-history-row{display:flex;flex-wrap:wrap;gap:4px 14px;padding:8px 0;border-bottom:1px solid var(--h-border,#e9e1d8);overflow-wrap:anywhere}.action-history-row:last-child{border-bottom:0}.action-history-row time{color:var(--h-muted,#8c8278)}
+  .setup-notify-category{display:flex;align-items:center;gap:8px;min-height:44px}
+  .setup-picker{min-width:0;border:1px solid var(--h-border,#e9e1d8);border-radius:11px;background:var(--h-surface,#fff)}.setup-picker summary{min-height:46px;padding:13px 28px 10px 10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer;position:relative;list-style:none}.setup-picker summary::-webkit-details-marker{display:none}.setup-picker summary:after{content:"▾";position:absolute;right:10px}.setup-picker-body{display:flex;flex-direction:column;gap:6px;padding:0 8px 8px}.setup-picker-body select{height:184px;padding:3px}.setup-picker-body option{padding:7px}.setup-picker-hint{color:var(--h-muted,#8c8278);font-weight:500}.preview-toolbar{display:flex;align-items:center;flex-wrap:wrap;gap:12px;margin-top:14px;font-size:12px}.preview-inputs{display:flex;flex-wrap:wrap;gap:8px 18px}.preview-inputs span{overflow-wrap:anywhere}.setup-preview>.preview-device{margin-top:12px;padding:12px 14px;border:0;border-radius:12px}.setup-preview>.preview-inputs{margin-top:4px}.action-history{max-height:520px;overflow-y:auto;border:1px solid var(--h-border,#e9e1d8);border-radius:12px;padding:4px 12px}.action-history-row{display:flex;flex-wrap:wrap;gap:4px 14px;padding:8px 0;border-bottom:1px solid var(--h-border,#e9e1d8);overflow-wrap:anywhere}.action-history-row:last-child{border-bottom:0}.action-history-row time{color:var(--h-muted,#8c8278)}
   .setup-card .setup-pauses-heading{margin:0}.setup-pauses-toggle{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;min-height:44px;padding:0;border:0;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}
   .setup-preview>.preview-device{background:#eeeae5;color:#2f2a25}.setup-preview>.preview-device--off{background:#444b50;color:#fff}.setup-preview>.preview-device--idle{background:#93989b}.setup-preview>.preview-device--heat{background:#e9a29b}.setup-preview>.preview-device--cool{background:#dcecf7}
   .action-history-head{flex-wrap:wrap}.action-history-controls{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:8px}.action-history-controls select{max-width:100%;min-height:44px;border:1px solid var(--h-border,#e9e1d8);border-radius:12px;padding:10px;background:var(--h-surface,#fff);color:inherit;font-weight:750}

@@ -2,18 +2,18 @@ import asyncio
 from datetime import timedelta
 import tempfile
 import unittest
-from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from homeassistant.core import HomeAssistant
 
 from custom_components.climate_control_center import notifications
+from custom_components.climate_control_center.controller import Controller
 from custom_components.climate_control_center.notifications import (
     NotificationStore,
     ReviewNotifier,
     available_targets,
 )
-from custom_components.climate_control_center.storage import ConfigurationConflict
+from custom_components.climate_control_center.storage import ConfigurationConflict, HandoverStore
 
 
 class ReviewNotificationTests(unittest.IsolatedAsyncioTestCase):
@@ -30,10 +30,17 @@ class ReviewNotificationTests(unittest.IsolatedAsyncioTestCase):
         self.hass.services.async_register("notify", "send_message", record)
         self.hass.states.async_set("notify.tablet", "unknown", {"friendly_name": "Tablet"})
         self.store = NotificationStore(self.hass)
-        self.controller = SimpleNamespace(
-            enabled=True, external_review_required=False, pending_targets={}, pending_modes={},
-        )
-        self.notifier = ReviewNotifier(self.hass, self.store, self.controller)
+        self.controller = Mock(spec=Controller)
+        self.controller.enabled = True
+        self.controller.external_review_required = False
+        self.controller.pending_targets = {}
+        self.controller.pending_modes = {}
+        self.controller.recovery_holds = []
+        self.controller.recovery_required = False
+        self.controller.starting = False
+        self.handover = Mock(spec=HandoverStore)
+        self.handover.async_snapshot = AsyncMock(return_value={"active": False})
+        self.notifier = ReviewNotifier(self.hass, self.store, self.controller, self.handover)
 
     async def asyncTearDown(self):
         await self.hass.async_stop()
@@ -83,6 +90,71 @@ class ReviewNotificationTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ConfigurationConflict):
             await self.store.async_save([], 0)
         self.assertEqual((await self.store.async_load())["targets"], ["notify.tablet"])
+
+    async def test_legacy_settings_preserve_targets_and_outside_alert_default(self):
+        await self.store._store.async_save({"revision": 3, "targets": ["notify.mobile_app_phone"]})
+        saved = await self.store.async_load()
+        self.assertEqual(saved["categories"], ["outside_review"])
+        updated = await self.store.async_save(saved["targets"], 3, ["radiator_recovery"])
+        self.assertEqual(updated["targets"], ["notify.mobile_app_phone"])
+        self.assertEqual((await self.store.async_load())["categories"], ["radiator_recovery"])
+        with self.assertRaises(ValueError):
+            await self.store.async_save(updated["targets"], 4, ["unknown"])
+
+    async def test_radiator_and_outside_categories_alert_independently(self):
+        await self.store.async_save(
+            ["notify.mobile_app_phone"], 0, ["outside_review", "radiator_recovery"],
+        )
+        self.controller.external_review_required = True
+        await self.notifier.async_check()
+        await self.notifier.async_check()
+        self.assertEqual(len(self.calls), 1)
+        self.controller.recovery_holds = ["climate.room"]
+        await self.notifier.async_check()
+        await self.notifier.async_check()
+        self.assertEqual(len(self.calls), 2)
+        self.assertIn("climate.room", self.calls[-1][1]["message"])
+        self.assertIn("Setup", self.calls[-1][1]["message"])
+        await self.notifier.async_check()
+        self.assertEqual(len(self.calls), 2)
+        self.controller.recovery_holds = []
+        await self.notifier.async_check()
+        self.controller.recovery_holds = ["climate.room"]
+        await self.notifier.async_check()
+        await self.notifier.async_check()
+        self.assertEqual(len(self.calls), 3)
+
+    async def test_disabled_category_and_stopped_recorded_recovery(self):
+        await self.store.async_save(["notify.mobile_app_phone"], 0)
+        self.controller.enabled = False
+        self.controller.recovery_required = True
+        self.handover.async_snapshot.return_value = {"active": True, "pending_recovery": "climate.room"}
+        await self.notifier.async_check()
+        await self.notifier.async_check()
+        self.assertEqual(self.calls, [])
+        await self.store.async_save(["notify.mobile_app_phone"], 1, ["radiator_recovery"])
+        await self.notifier.async_check()
+        await self.notifier.async_check()
+        self.assertEqual(len(self.calls), 1)
+        self.assertIn("climate.room", self.calls[0][1]["message"])
+
+    async def test_adding_a_device_after_review_begins_still_alerts(self):
+        self.controller.external_review_required = True
+        await self.notifier.async_check()
+        await self.notifier.async_check()
+        await self.store.async_save(["notify.mobile_app_phone"], 0)
+        await self.notifier.async_check()
+        await self.notifier.async_check()
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_disabling_outside_review_does_not_disable_radiator_alerts(self):
+        await self.store.async_save(["notify.mobile_app_phone"], 0, ["radiator_recovery"])
+        self.controller.external_review_required = True
+        self.controller.recovery_holds = ["climate.room"]
+        await self.notifier.async_check()
+        await self.notifier.async_check()
+        self.assertEqual(len(self.calls), 1)
+        self.assertIn("climate.room", self.calls[0][1]["message"])
 
 
 if __name__ == "__main__":

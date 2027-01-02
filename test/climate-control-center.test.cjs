@@ -1868,6 +1868,37 @@ test("notification devices can be added and removed from the control tab", async
   assert.deepEqual(JSON.parse(JSON.stringify(saves)), [["notify.gone", "notify.phone"], ["notify.phone"]]);
 });
 
+test("notification category selections save immediately and failures leave saved settings unchanged", async () => {
+  const card = makeCard(), saves = [];
+  let fail = false;
+  card._hass.callWS = async (message) => {
+    if (message.type === "climate_control_center/notifications/save") {
+      saves.push(JSON.parse(JSON.stringify(message)));
+      if (fail) throw new Error("Save failed");
+      return { revision: message.revision + 1, targets: message.targets, categories: message.categories };
+    }
+    return {
+      revision: 1, configuration: { systems: [], rooms: [] }, handover: { active: false, legacy: [] },
+      control_status: { enabled: false },
+      notifications: { revision: 0, targets: ["notify.phone"], categories: ["outside_review"], available: [] },
+    };
+  };
+  await click(card, { action: "setup-open" });
+  card._setup.tab = "control";
+  card._render();
+  assert.match(card.shadowRoot.innerHTML, /data-notification-category="outside_review" checked/);
+  assert.match(card.shadowRoot.innerHTML, /data-notification-category="radiator_recovery"\s+>/);
+  card._change({ target: { dataset: { notificationCategory: "radiator_recovery" }, checked: true } });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(saves[0].categories, ["outside_review", "radiator_recovery"]);
+  assert.match(card.shadowRoot.innerHTML, /data-notification-category="radiator_recovery" checked/);
+  fail = true;
+  card._change({ target: { dataset: { notificationCategory: "outside_review" }, checked: false } });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.match(card.shadowRoot.innerHTML, /Save failed/);
+  assert.match(card.shadowRoot.innerHTML, /data-notification-category="outside_review" checked/);
+});
+
 test("the dashboard clock also refreshes live control indicators", () => {
   const card = makeCard(), timers = [];
   const originalInterval = context.setInterval;

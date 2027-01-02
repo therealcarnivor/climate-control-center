@@ -400,6 +400,7 @@ async def save_automation_selection(
     "type": "climate_control_center/notifications/save",
     "revision": int,
     "targets": [str],
+    vol.Optional("categories"): [str],
 })
 @websocket_api.require_admin
 @websocket_api.async_response
@@ -408,7 +409,9 @@ async def save_notifications(
 ) -> None:
     """Save the devices alerted when a review is waiting."""
     try:
-        result = await _runtime(hass).notifications.async_save(msg["targets"], msg["revision"])
+        result = await _runtime(hass).notifications.async_save(
+            msg["targets"], msg["revision"], msg.get("categories"),
+        )
     except ConfigurationConflict as err:
         connection.send_error(msg["id"], "conflict", str(err))
         return

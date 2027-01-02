@@ -14,6 +14,7 @@ from .storage import ConfigurationConflict
 
 if TYPE_CHECKING:
     from .controller import Controller
+    from .storage import HandoverStore
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -23,6 +24,9 @@ CHECK_INTERVAL = timedelta(seconds=30)
 START_DELAY = timedelta(seconds=60)
 TITLE = "Climate Control Center"
 MESSAGE = "An outside command is waiting for review. Open the climate dashboard and press Review."
+OUTSIDE_REVIEW = "outside_review"
+RADIATOR_RECOVERY = "radiator_recovery"
+NOTIFICATION_CATEGORIES = frozenset((OUTSIDE_REVIEW, RADIATOR_RECOVERY))
 
 
 def review_required(controller: "Controller | None") -> bool:
@@ -60,7 +64,9 @@ class NotificationStore:
     @staticmethod
     def _validate(data: Any) -> dict[str, Any]:
         if (
-            not isinstance(data, dict) or set(data) != {"revision", "targets"}
+            not isinstance(data, dict) or set(data) not in (
+                {"revision", "targets"}, {"revision", "targets", "categories"},
+            )
             or type(data["revision"]) is not int or data["revision"] < 0
             or not isinstance(data["targets"], list)
             or not all(
@@ -70,7 +76,17 @@ class NotificationStore:
             or len(set(data["targets"])) != len(data["targets"])
         ):
             raise ValueError("Invalid notification devices")
-        return {"revision": data["revision"], "targets": list(data["targets"])}
+        categories = data.get("categories", [OUTSIDE_REVIEW])
+        if (
+            not isinstance(categories, list)
+            or not all(isinstance(item, str) and item in NOTIFICATION_CATEGORIES for item in categories)
+            or len(set(categories)) != len(categories)
+        ):
+            raise ValueError("Invalid notification categories")
+        return {
+            "revision": data["revision"], "targets": list(data["targets"]),
+            "categories": list(categories),
+        }
 
     async def _load(self) -> dict[str, Any]:
         data = await self._store.async_load()
@@ -81,15 +97,20 @@ class NotificationStore:
         async with self._lock:
             return await self._load()
 
-    async def async_save(self, targets: list[str], revision: int) -> dict[str, Any]:
-        """Save the chosen devices, rejecting stale edits."""
+    async def async_save(
+        self, targets: list[str], revision: int, categories: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Save notification preferences, rejecting stale edits."""
         async with self._lock:
             current = await self._load()
             if type(revision) is not int or revision != current["revision"]:
                 raise ConfigurationConflict("Notification devices changed; reopen setup")
             if self._hass.state is CoreState.stopping:
                 raise RuntimeError("Cannot save notification devices while Home Assistant is stopping")
-            result = self._validate({"revision": revision + 1, "targets": targets})
+            result = self._validate({
+                "revision": revision + 1, "targets": targets,
+                "categories": current["categories"] if categories is None else categories,
+            })
             await self._store.async_save(result)
             if self._hass.state is CoreState.stopping or await self._store.async_load() != result:
                 raise RuntimeError("Notification devices were not persisted")
@@ -99,11 +120,15 @@ class NotificationStore:
 class ReviewNotifier:
     """Send one alert each time a review becomes outstanding."""
 
-    def __init__(self, hass: HomeAssistant, store: NotificationStore, controller: "Controller") -> None:
+    def __init__(
+        self, hass: HomeAssistant, store: NotificationStore, controller: "Controller",
+        handover: "HandoverStore",
+    ) -> None:
         self._hass = hass
         self._store = store
         self._controller = controller
-        self._checks = 0
+        self._handover = handover
+        self._checks: dict[tuple[str, str], int] = {}
         self._cancel_started = None
         self._unsubscribe = None
 
@@ -131,23 +156,37 @@ class ReviewNotifier:
 
     async def async_check(self, _now: datetime | None = None) -> None:
         """Alert once a review has persisted; stay quiet until it clears."""
-        if not review_required(self._controller):
-            self._checks = 0
-            return
-        self._checks += 1
-        if self._checks != 2:
-            return
         try:
-            targets = (await self._store.async_load())["targets"]
+            settings = await self._store.async_load()
         except ValueError:
             _LOGGER.exception("Could not read the notification devices")
             return
-        for target in targets:
-            await self._async_send(target)
+        if not settings["targets"]:
+            self._checks.clear()
+            return
+        reviews: dict[tuple[str, str], str] = {}
+        if OUTSIDE_REVIEW in settings["categories"] and review_required(self._controller):
+            reviews[(OUTSIDE_REVIEW, "")] = MESSAGE
+        if RADIATOR_RECOVERY in settings["categories"]:
+            holds = set(self._controller.recovery_holds)
+            if self._controller.recovery_required and not self._controller.starting and not self._controller.enabled:
+                record = await self._handover.async_snapshot()
+                if record["active"] and record.get("pending_recovery"):
+                    holds.add(record["pending_recovery"])
+            for entity_id in sorted(holds):
+                reviews[(RADIATOR_RECOVERY, entity_id)] = (
+                    f"{entity_id}: radiator recovery was interrupted. "
+                    "Check the equipment in Setup > Control before releasing the hold."
+                )
+        self._checks = {key: min(self._checks.get(key, 0) + 1, 3) for key in reviews}
+        messages = [message for key, message in reviews.items() if self._checks[key] == 2]
+        for message in messages:
+            for target in settings["targets"]:
+                await self._async_send(target, message)
 
-    async def _async_send(self, target: str) -> None:
+    async def _async_send(self, target: str, message: str) -> None:
         service = target.removeprefix("notify.")
-        data = {"title": TITLE, "message": MESSAGE}
+        data = {"title": TITLE, "message": message}
         if not self._hass.services.has_service("notify", service):
             if self._hass.states.get(target) is None:
                 _LOGGER.warning("Notification device %s is unavailable", target)

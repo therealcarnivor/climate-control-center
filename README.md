@@ -447,10 +447,13 @@ resume the handover.
 
 To be alerted on a phone or tablet, open **Setup → Control → Notifications**,
 choose a Home Assistant notification device and press **Add device**. **Remove**
-takes it off the list; changes save straight away. One alert is sent when a new
-outside-command review has been waiting for about a minute, and no more until it
-is cleared. After a restart, nothing is sent for about 90 seconds while entities
-load. Radiator recovery holds do not by themselves trigger this alert.
+takes it off the list; changes save straight away. Tick the categories to notify
+for: outside-command reviews and interrupted radiator recovery. Outside-command
+reviews remain enabled by default; radiator recovery notifications must be
+enabled explicitly. Each selected review is alerted after it has persisted for
+about a minute, and not again until it clears and recurs. After a restart,
+nothing is sent for about 90 seconds while entities load. Interrupted recovery
+alerts also cover a recorded hold awaiting review after a restart.
 
 Choose **Stop control and restore automations** to stop live control and restore
 the confirmed pre-handover states. Stopping waits for in-flight actions.
